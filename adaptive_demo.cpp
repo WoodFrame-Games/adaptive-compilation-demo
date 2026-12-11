@@ -23,17 +23,18 @@
 
 static const int EFFECT_COUNT = 4;
 static const int VARIANT_COUNT = 4;
-static const int TOOL_COUNT = 11;
+static const int TOOL_COUNT = 12;
 static const int LUT_SIZE = 1024;
 
-// Eleven compilation tiers are benchmarked as well as the code variants.
+// Twelve compilation tiers are benchmarked as well as the code variants.
 // 0-2: g++ tiers, 3: clang++, 4: Rust cdylib (raymarch kernels),
 // 5: g++ with link-time optimization, 6: g++ with profile-guided optimization,
 // 7: clang++ with link-time optimization, 8: g++ without exceptions/RTTI,
-// 9: g++ with loop unrolling, 10: g++ preferring 256-bit vectors.
+// 9: g++ with loop unrolling, 10: g++ preferring 256-bit vectors,
+// 11: g++ with the auto-vectorizer disabled.
 static const char* TOOL_NAMES[TOOL_COUNT] = {
     "O3", "native", "fast", "clang", "rust", "lto", "pgo", "clang_lto", "noeh",
-    "unroll", "vwidth"
+    "unroll", "vwidth", "novec"
 };
 static const char* TOOL_FLAGS[TOOL_COUNT] = {
     "-O3", "-O3 -march=native", "-O3 -march=native -ffast-math",
@@ -43,7 +44,8 @@ static const char* TOOL_FLAGS[TOOL_COUNT] = {
     "-O3 -march=native -ffast-math -flto -fuse-ld=lld",
     "-O3 -march=native -ffast-math -fno-exceptions -fno-rtti",
     "-O3 -march=native -ffast-math -funroll-loops",
-    "-O3 -march=native -ffast-math -mprefer-vector-width=256"
+    "-O3 -march=native -ffast-math -mprefer-vector-width=256",
+    "-O3 -march=native -ffast-math -fno-tree-vectorize"
 };
 static const double ACCEPT_RATIO = 0.985; // accept only >=1.5% faster than control
 
@@ -1878,7 +1880,7 @@ static void RunCompilation(bool fresh) {
             } else if (t == 4 && !rustc.empty()) {
                 SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": rustc " + TOOL_FLAGS[t]);
                 ok = CompileRust(rustc, rustPath, dllPath, logPath);
-            } else if (t == 5 || t == 8 || t == 9 || t == 10) {
+            } else if (t == 5 || t == 8 || t == 9 || t == 10 || t == 11) {
                 SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": g++ " + TOOL_FLAGS[t]);
                 ok = CompileDll(compiler, srcPath, dllPath, logPath, TOOL_FLAGS[t]);
             } else if (t == 6) {

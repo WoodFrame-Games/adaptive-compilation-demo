@@ -38,7 +38,7 @@ static const char* TOOL_FLAGS[TOOL_COUNT] = {
     "-O3 -march=native -ffast-math", "rustc -O -C target-cpu=native",
     "-O3 -march=native -ffast-math -flto",
     "pgo: -fprofile-generate -> train -> -fprofile-use",
-    "-O3 -march=native -ffast-math -flto",
+    "-O3 -march=native -ffast-math -flto -fuse-ld=lld",
     "-O3 -march=native -ffast-math -fno-exceptions -fno-rtti"
 };
 static const double ACCEPT_RATIO = 0.985; // accept only >=1.5% faster than control
@@ -745,7 +745,7 @@ static inline int Clamp255(float v) { int i = (int)v; return i < 0 ? 0 : (i > 25
 // MODE 2 helper: AVX2 marching over 8 lanes, mirroring every scalar operation
 // in the same order. Writes the hit distance per pixel (-1 for a miss); the
 // caller shades with the scalar path.
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), always_inline))
 static inline __m256 map8(__m256 x, __m256 y, __m256 z, __m256 sa, __m256 ca,
                           __m256 bob, __m256 orb) {
     const __m256 zero = _mm256_setzero_ps();
@@ -1868,7 +1868,7 @@ static void RunCompilation(bool fresh) {
             } else if (t == 4 && !rustc.empty()) {
                 SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": rustc " + TOOL_FLAGS[t]);
                 ok = CompileRust(rustc, rustPath, dllPath, logPath);
-            } else if (t == 5) {
+            } else if (t == 5 || t == 8) {
                 SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": g++ " + TOOL_FLAGS[t]);
                 ok = CompileDll(compiler, srcPath, dllPath, logPath, TOOL_FLAGS[t]);
             } else if (t == 6) {
@@ -1888,12 +1888,15 @@ static void RunCompilation(bool fresh) {
         // A partially loaded tool (Rust: raymarch only) keeps its nulls so it
         // is benchmarked only where it really has code.
         for (int t = 1; t < TOOL_COUNT; t++)
-            if (!g_dll[t])
+            if (!g_dll[t]) {
+                g_state.history.push_back(Timestamp() + " tool " + TOOL_NAMES[t] +
+                                          " failed to build: using O3 kernels");
                 for (int e = 0; e < EFFECT_COUNT; e++)
                     for (int i = 0; i < VARIANT_COUNT; i++) {
                         g_fn[t][e][i] = g_fn[0][e][i];
                         g_variantHashes[t][e][i] = g_variantHashes[0][e][i];
                     }
+            }
         bool primaryMissing = false;
         for (int e = 0; e < EFFECT_COUNT && !primaryMissing; e++)
             for (int i = 0; i < VARIANT_COUNT && !primaryMissing; i++)

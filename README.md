@@ -48,7 +48,7 @@ adaptive_demo.exe
    | 4 | rustc | `-O -C opt-level=3 -C target-cpu=native` | только raymarch |
    | 5 | g++ | `-O3 -march=native -ffast-math -flto` | все 4 эффекта |
    | 6 | g++ | PGO: `-fprofile-generate` → обучение → `-fprofile-use -fprofile-correction` | все 4 эффекта |
-   | 7 | clang++ | `-O3 -march=native -ffast-math -flto` | все 4 эффекта |
+   | 7 | clang++ | `-O3 -march=native -ffast-math -flto -fuse-ld=lld` | все 4 эффекта |
    | 8 | g++ | `-O3 -march=native -ffast-math -fno-exceptions -fno-rtti` | все 4 эффекта |
 
    Отсутствующий компилятор просто выпадает: clang и rustc ищутся отдельно, Rust-DLL грузится частично (только экспортированные `raymarch0..3`).
@@ -83,13 +83,12 @@ adaptive_demo.exe
 Последний прогон с девятью toolchain:
 
 ```
-bench plasma: O3=0.027 native=0.026 fast=0.027 clang=0.026 rust=- lto=0.027 pgo=0.026 clang_lto=0.026 noeh=0.028
-bench tunnel: O3=0.448 native=0.462 fast=0.443 clang=0.497 rust=- lto=0.448 pgo=0.442 clang_lto=0.429 noeh=0.452
-bench julia: O3=0.095 native=0.091 fast=0.096 clang=0.093 rust=- lto=0.096 pgo=0.089 clang_lto=0.089 noeh=0.087
-bench raymarch: O3=19.831 native=19.264 fast=10.124 clang=5.484 rust=13.808 lto=10.127 pgo=10.199 clang_lto=19.223 noeh=19.304
+bench raymarch: O3=16.782 native=16.302 fast=8.852 clang=4.699 rust=12.463 lto=8.728 pgo=8.764 clang_lto=4.643 noeh=8.854
 ```
 
-Два новых tier'а ничего не выиграли: `clang_lto` (19.2 мс) потерял именно то преимущество clang на AVX2-маршинге (5.48 мс), которое было у обычного clang, а `noeh` (-fno-exceptions -fno-rtti, 19.3 мс) совпал с обычным g++-O3. Похоже, LTO у clang мешает инлайну функции с `target("avx2")`, а исключения/RTTI в этих ядрах и так не используются. Чемпион в этом прогоне — clang, `mode 2`, 5.48 мс (разброс между прогонами 4.7–5.5 мс).
+Первые замеры этих двух tier'ов дали `clang_lto=19.2` и `noeh=19.3`, то есть ровно числа обычного `-O3`. Причина оказалась не в оптимизациях, а в том, что обе сборки молча откатывались на клоны O3-ядер: `clang++ -flto` не мог слинковаться (`unable to pass LLVM bit-code files to linker`) без lld, а ветка компиляции для `noeh` вообще отсутствовала. После `-fuse-ld=lld` и добавления ветки clang_lto реально стал лучшим (4.64 мс), а noeh сравнялся с обычным fast-math (8.85 мс). Теперь неудачная сборка toolchain пишется в историю строкой `tool <name> failed to build: using O3 kernels`, чтобы такие клоны больше не выглядели как реальные результаты.
+
+Отдельно проверялась гипотеза, что LTO ломает инлайн AVX2-функции: `map8` помечен `always_inline`, но время clang не изменилось (4.69–4.83 мс), так что гипотеза не подтвердилась. Чемпион: clang_lto, `mode 2`, 4.64 мс.
 
 Отдельно после бенчмарка снимается p95 на реальной трассе: raymarch-чемпион, 90 кадров, рабочий масштаб буфера. Строки пишутся в `telemetry_log.csv` с `session=0`, а `kernel_mask` в них — номер toolchain (2 = fast, 5 = lto, 6 = pgo). Два прогона:
 

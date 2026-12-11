@@ -1562,6 +1562,50 @@ static KParams MakeParams(int effect, int frame) {
     return p;
 }
 
+// Measures the p95 frame time of one kernel build over a short real trace.
+static double MeasureTraceP95(RenderFn fn, int w, int h, int frames,
+                              double& avgMs, double& cpuPct, double& dropPct) {
+    std::vector<uint32_t> buf((size_t)w * h);
+    std::vector<double> times;
+    times.reserve(frames);
+    KParams p = MakeParams(3, 0);
+    for (int f = 0; f < 5; f++) fn(buf.data(), w, h, 0, h, f, &p);
+    FILETIME ct, et, k0, u0, k1, u1;
+    GetProcessTimes(GetCurrentProcess(), &ct, &et, &k0, &u0);
+    int64_t t0 = NowTicks();
+    for (int f = 0; f < frames; f++) {
+        int64_t f0 = NowTicks();
+        fn(buf.data(), w, h, 0, h, 40 + f, &p);
+        times.push_back(TicksToMs(NowTicks() - f0));
+    }
+    int64_t t1 = NowTicks();
+    GetProcessTimes(GetCurrentProcess(), &ct, &et, &k1, &u1);
+    auto val = [](const FILETIME& ft) {
+        return (double)(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
+    };
+    double usedMs = (val(k1) - val(k0) + val(u1) - val(u0)) / 10000.0;
+    double wallMs = TicksToMs(t1 - t0);
+    avgMs = wallMs / frames;
+    cpuPct = wallMs > 0 ? std::clamp(100.0 * usedMs / wallMs, 0.0, 100.0) : 0.0;
+    std::sort(times.begin(), times.end());
+    dropPct = 100.0 * (double)std::count_if(times.begin(), times.end(),
+        [](double v) { return v > (double)g_cfg.frame_ms; }) / (double)frames;
+    return times[(size_t)(times.size() * 0.95)];
+}
+
+// Tool-comparison rows use session=0 so they never mix with play sessions;
+// kernel_mask then carries the raw toolchain index.
+static void AppendToolCompareRow(int tool, int effect, int frames, double avgMs,
+                                 double p95, double cpu, double mem, double dropPct) {
+    std::string path = g_dir + "telemetry_log.csv";
+    bool exists = FileExists(path);
+    std::ofstream o(path, std::ios::app);
+    if (!exists) o << "time,session,level,frames,avg_fps,p95_ms,cpu_pct,mem_mb,kernel_mask,scale_pct,hot_effect,drop_pct\n";
+    o << Timestamp() << ",0," << g_state.level << "," << frames << ","
+      << (avgMs > 0 ? 1000.0 / avgMs : 0.0) << "," << p95 << "," << cpu << "," << mem << ","
+      << tool << "," << g_state.scale_pct << "," << effect << "," << dropPct << "\n";
+}
+
 // Two-phase profile-guided optimization: build an instrumented copy of the
 // generated kernels, exercise every exported variant so the profile matches
 // the real workload, flush gcov, then rebuild with -fprofile-use.
@@ -1584,22 +1628,41 @@ static bool TrainPgoProfile(const std::wstring& compiler, const std::string& src
 
     HMODULE hTrain = LoadLibraryA(trainDll.c_str());
     if (!hTrain) return false;
+
+    // Train on the real trace: the raymarch champion (candidate 0) rendered at
+    // the working buffer scale dominates the profile, exactly like a session.
+    const int runW = std::max(64, g_cfg.base_w * g_state.scale_pct / 100);
+    const int runH = std::max(36, g_cfg.base_h * g_state.scale_pct / 100);
+    std::vector<uint32_t> traceBuf((size_t)runW * runH);
+    KParams pr = MakeParams(3, 0);
+    RenderFn traceFn = reinterpret_cast<RenderFn>(GetProcAddress(hTrain, "raymarch0"));
+    int traceFrames = 150;
+    if (traceFn)
+        for (int f = 0; f < traceFrames; f++)
+            traceFn(traceBuf.data(), runW, runH, 0, runH, f, &pr);
+    // Short coverage of every other export keeps -fprofile-use free of
+    // missing-profile warnings.
     for (int e = 0; e < EFFECT_COUNT; e++) {
         KParams p = MakeParams(e, 0);
         for (int i = 0; i < VARIANT_COUNT; i++) {
+            if (e == 3 && i == 0) continue; // already trained on the trace
             char n[32];
             snprintf(n, sizeof(n), "%s%d", KERNEL_NAMES[e], i);
             RenderFn fn = reinterpret_cast<RenderFn>(GetProcAddress(hTrain, n));
             if (!fn) continue;
-            int frames = (e == 3) ? 6 : 24;
-            for (int f = 0; f < frames; f++)
+            for (int f = 0; f < 4; f++)
                 fn(g_scratch, g_cfg.base_w, g_cfg.base_h, 0, g_cfg.base_h, f, &p);
         }
     }
     auto flush = reinterpret_cast<void(*)()>(GetProcAddress(hTrain, "flush_profile"));
     if (flush) flush();
     FreeLibrary(hTrain);
-    return CountGcdaFiles(g_genDir) > 0;
+    int gcda = CountGcdaFiles(g_genDir);
+    char ph[200];
+    snprintf(ph, sizeof(ph), "%s pgo train: raymarch0 trace %df @%dx%d + coverage, gcda=%d",
+             Timestamp().c_str(), traceFrames, runW, runH, gcda);
+    g_state.history.push_back(ph);
+    return gcda > 0;
 }
 
 static void RunCompilation(bool fresh) {
@@ -1811,6 +1874,30 @@ static void RunCompilation(bool fresh) {
     for (int e = 0; e < EFFECT_COUNT; e++)
         if (g_state.champ[e].unroll < 1) g_state.champ[e] = g_desc[e][g_champ[e]];
     SaveState(g_dir + "optimizer_state.txt", g_state);
+
+    // Real-trace p95 comparison of the fast / LTO / PGO builds on the raymarch
+    // champion at the working buffer scale. Rows land in telemetry_log.csv.
+    {
+        int runW = std::max(64, g_cfg.base_w * g_state.scale_pct / 100);
+        int runH = std::max(36, g_cfg.base_h * g_state.scale_pct / 100);
+        const int traceFrames = 90;
+        int tools[] = {2, 5, 6};
+        for (int t : tools) {
+            RenderFn fn = g_fn[t][3][g_champ[3]];
+            if (!fn) continue;
+            double avg = 0, cpu = 0, drop = 0;
+            double p95 = MeasureTraceP95(fn, runW, runH, traceFrames, avg, cpu, drop);
+            PROCESS_MEMORY_COUNTERS pmc{};
+            GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc));
+            AppendToolCompareRow(t, 3, traceFrames, avg, p95, cpu,
+                                 pmc.WorkingSetSize / (1024.0 * 1024.0), drop);
+            char th[200];
+            snprintf(th, sizeof(th), "%s trace raymarch %s @%d%%: avg=%.3fms p95=%.3fms drops=%.1f%%",
+                     Timestamp().c_str(), TOOL_NAMES[t], g_state.scale_pct, avg, p95, drop);
+            g_state.history.push_back(th);
+        }
+        SaveState(g_dir + "optimizer_state.txt", g_state);
+    }
     SetStatus("ГОТОВО: запуск демки");
 }
 

@@ -50,6 +50,8 @@ adaptive_demo.exe
    | 6 | g++ | PGO: `-fprofile-generate` → обучение → `-fprofile-use -fprofile-correction` | все 4 эффекта |
    | 7 | clang++ | `-O3 -march=native -ffast-math -flto -fuse-ld=lld` | все 4 эффекта |
    | 8 | g++ | `-O3 -march=native -ffast-math -fno-exceptions -fno-rtti` | все 4 эффекта |
+   | 9 | g++ | `-O3 -march=native -ffast-math -funroll-loops` | все 4 эффекта |
+   | 10 | g++ | `-O3 -march=native -ffast-math -mprefer-vector-width=256` | все 4 эффекта |
 
    Отсутствующий компилятор просто выпадает: clang и rustc ищутся отдельно, Rust-DLL грузится частично (только экспортированные `raymarch0..3`).
 
@@ -80,11 +82,13 @@ adaptive_demo.exe
 
 С добавлением AVX2-режима raymarch-чемпион сменился на `mode 2` из clang-toolchain: 4.69 мс против 8.56 мс прежнего лучшего, то есть ещё вдвое быстрее. Интересно, что AVX2 под g++ дал лишь ~16.5 мс (хуже скалярного fast-math), а под clang — 4.69 мс: clang лучше инлайнит векторный маршинг вместе с fast-math. Это ровно тот случай, для которого система перебирает toolchain, а не полагается на один компилятор.
 
-Последний прогон с девятью toolchain:
+Последний прогон с одиннадцатью toolchain:
 
 ```
-bench raymarch: O3=16.782 native=16.302 fast=8.852 clang=4.699 rust=12.463 lto=8.728 pgo=8.764 clang_lto=4.643 noeh=8.854
+bench raymarch: O3=16.731 native=16.716 fast=8.926 clang=4.668 rust=12.426 lto=8.811 pgo=8.861 clang_lto=4.703 noeh=8.991 unroll=8.799 vwidth=8.949
 ```
+
+`-funroll-loops` дал 8.80 мс против 8.93 у обычного fast-math (около 1.4%, на грани шума), `-mprefer-vector-width=256` не дал ничего (8.95). Оба флага не приблизились к clang (4.67 мс) и не изменили чемпиона.
 
 Первые замеры этих двух tier'ов дали `clang_lto=19.2` и `noeh=19.3`, то есть ровно числа обычного `-O3`. Причина оказалась не в оптимизациях, а в том, что обе сборки молча откатывались на клоны O3-ядер: `clang++ -flto` не мог слинковаться (`unable to pass LLVM bit-code files to linker`) без lld, а ветка компиляции для `noeh` вообще отсутствовала. После `-fuse-ld=lld` и добавления ветки clang_lto реально стал лучшим (4.64 мс), а noeh сравнялся с обычным fast-math (8.85 мс). Теперь неудачная сборка toolchain пишется в историю строкой `tool <name> failed to build: using O3 kernels`, чтобы такие клоны больше не выглядели как реальные результаты.
 

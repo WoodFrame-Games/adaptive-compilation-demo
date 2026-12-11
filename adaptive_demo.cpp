@@ -291,6 +291,11 @@ struct State {
     // counters since the last actual compilation pass: they drive the prompt
     uint64_t frames_since_pass = 0;
     int sessions_since_pass = 0;
+    int scale_pct = 100;
+    int last_hot_effect = -1;
+    double last_hot_ms = 0.0;
+    double last_p95_ms = 0.0;
+    double last_drop_pct = 0.0;
     VariantDesc champ[EFFECT_COUNT];
     int champTool[EFFECT_COUNT] = {0, 0, 0, 0};
     int threads = 1;
@@ -317,6 +322,11 @@ static State LoadState(const std::string& path, const Hardware& hw, bool& fresh)
     s.total_frames = (uint64_t)strtoull(GetKey(lines, "total_frames", "0").c_str(), nullptr, 10);
     s.frames_since_pass = (uint64_t)strtoull(GetKey(lines, "frames_since_pass", "0").c_str(), nullptr, 10);
     s.sessions_since_pass = GetInt(lines, "sessions_since_pass", 0);
+    s.scale_pct = std::clamp(GetInt(lines, "scale_pct", 100), 60, 150);
+    s.last_hot_effect = GetInt(lines, "last_hot_effect", -1);
+    s.last_hot_ms = GetDouble(lines, "last_hot_ms", 0.0);
+    s.last_p95_ms = GetDouble(lines, "last_p95_ms", 0.0);
+    s.last_drop_pct = GetDouble(lines, "last_drop_pct", 0.0);
     s.threads = GetInt(lines, "threads", 1);
     for (int e = 0; e < EFFECT_COUNT; e++) {
         char k1[32], k2[32], k3[32];
@@ -353,6 +363,11 @@ static void SaveState(const std::string& path, const State& s) {
     o << "total_frames=" << s.total_frames << "\n";
     o << "frames_since_pass=" << s.frames_since_pass << "\n";
     o << "sessions_since_pass=" << s.sessions_since_pass << "\n";
+    o << "scale_pct=" << s.scale_pct << "\n";
+    o << "last_hot_effect=" << s.last_hot_effect << "\n";
+    o << "last_hot_ms=" << s.last_hot_ms << "\n";
+    o << "last_p95_ms=" << s.last_p95_ms << "\n";
+    o << "last_drop_pct=" << s.last_drop_pct << "\n";
     o << "threads=" << s.threads << "\n";
     for (int e = 0; e < EFFECT_COUNT; e++) {
         o << "champ" << e << "_mode=" << s.champ[e].mode << "\n";
@@ -996,7 +1011,7 @@ static void SetStatus(const std::string& s, bool pump = true) {
     }
 }
 
-static void CreateBuffers(int w, int h) {
+static void CreateFrameBuffers(int w, int h) {
     if (g_hdcFrame) { DeleteDC(g_hdcFrame); g_hdcFrame = nullptr; }
     if (g_hbmpFrame) { DeleteObject(g_hbmpFrame); g_hbmpFrame = nullptr; }
     g_bufW = w; g_bufH = h;
@@ -1012,6 +1027,9 @@ static void CreateBuffers(int w, int h) {
     g_hdcFrame = CreateCompatibleDC(dc);
     SelectObject(g_hdcFrame, g_hbmpFrame);
     ReleaseDC(g_hwnd, dc);
+}
+
+static void CreateScratch(int w, int h) {
     if (g_scratch) { delete[] g_scratch; g_scratch = nullptr; }
     g_scratch = new uint32_t[(size_t)w * h];
 }
@@ -1071,7 +1089,8 @@ static void DrawHud(HDC dc, int effect, int frame) {
     snprintf(line, sizeof(line), "MEM  %.1f / %d MB budget   |   RAM detected %llu MB",
              g_memMb, g_cfg.mem_mb, (unsigned long long)g_hw.ram_mb);
     DrawTextLine(dc, line, bx + 12, y, GR); y += 18;
-    snprintf(line, sizeof(line), "RES  %dx%d internal -> %dx%d window", g_bufW, g_bufH, g_cw, g_ch);
+    snprintf(line, sizeof(line), "RES  %dx%d @%d%% internal -> %dx%d window",
+             g_bufW, g_bufH, g_state.scale_pct, g_cw, g_ch);
     DrawTextLine(dc, line, bx + 12, y, GR); y += 18;
 
     snprintf(line, sizeof(line), "FPS  %6.1f   avg %6.1f   frame %6.2f ms", g_fps, g_fpsAvg, g_totalMs);
@@ -1201,17 +1220,17 @@ static void UpdateCpuMemory() {
 }
 
 static void AppendTelemetryLog(uint64_t sessionFrames, double avgFps, double p95,
-                               double cpu, double mem) {
+                               double cpu, double mem, int scalePct, int hotEffect, double dropPct) {
     std::string path = g_dir + "telemetry_log.csv";
     bool exists = FileExists(path);
     std::ofstream o(path, std::ios::app);
-    if (!exists) o << "time,session,level,frames,avg_fps,p95_ms,cpu_pct,mem_mb,kernel_mask\n";
+    if (!exists) o << "time,session,level,frames,avg_fps,p95_ms,cpu_pct,mem_mb,kernel_mask,scale_pct,hot_effect,drop_pct\n";
     int mask = 0;
     for (int e = 0; e < EFFECT_COUNT; e++)
         mask |= (g_tool[e] * VARIANT_COUNT + g_champ[e]) << (e * 4);
     o << Timestamp() << "," << g_state.sessions + 1 << "," << g_state.level << ","
       << sessionFrames << "," << avgFps << "," << p95 << "," << cpu << "," << mem << ","
-      << mask << "\n";
+      << mask << "," << scalePct << "," << hotEffect << "," << dropPct << "\n";
 }
 
 static double CurrentP95() {
@@ -1227,7 +1246,19 @@ static void FinishSession(bool scheduleRecompile) {
     g_state.frames_since_pass += g_tel.frames;
     g_state.sessions_since_pass++;
     g_state.threads = g_cfg.threads;
-    AppendTelemetryLog(g_tel.frames, g_fpsAvg, CurrentP95(), g_cpuPct, g_memMb);
+    double p95 = CurrentP95();
+    int hot = -1;
+    double hotMs = 0.0;
+    for (int e = 0; e < EFFECT_COUNT; e++) {
+        double avg = g_tel.effSum[e] / std::max<uint64_t>(1, g_tel.effFrames[e]);
+        if (avg > hotMs) { hotMs = avg; hot = e; }
+    }
+    g_state.last_hot_effect = hot;
+    g_state.last_hot_ms = hotMs;
+    g_state.last_p95_ms = p95;
+    g_state.last_drop_pct = g_tel.frames ? 100.0 * g_tel.drops / g_tel.frames : 0.0;
+    AppendTelemetryLog(g_tel.frames, g_fpsAvg, p95, g_cpuPct, g_memMb,
+                       g_state.scale_pct, hot, g_state.last_drop_pct);
     SaveState(g_dir + "optimizer_state.txt", g_state);
 }
 
@@ -1242,9 +1273,17 @@ static std::vector<VariantDesc> BuildCandidateSet(const State& state, bool fresh
         base.mode = std::clamp(base.mode, 0, 1);
         base.unroll = std::clamp(base.unroll, 1, 16);
         v[e * VARIANT_COUNT + 0] = base; // keep the champion as a control
-        v[e * VARIANT_COUNT + 1] = VariantDesc{base.mode, std::clamp(base.unroll * 2, 1, 16)};
-        v[e * VARIANT_COUNT + 2] = VariantDesc{1 - base.mode, base.unroll};
-        v[e * VARIANT_COUNT + 3] = VariantDesc{1 - base.mode, std::clamp(base.unroll + 2, 1, 16)};
+        bool hot = !fresh && state.last_hot_effect == e && state.last_hot_ms > 0;
+        if (hot) {
+            // Telemetry says this effect dominates frame time: search a wider neighborhood.
+            v[e * VARIANT_COUNT + 1] = VariantDesc{base.mode, std::clamp(base.unroll * 2, 1, 16)};
+            v[e * VARIANT_COUNT + 2] = VariantDesc{1 - base.mode, std::clamp(base.unroll + 3, 1, 16)};
+            v[e * VARIANT_COUNT + 3] = VariantDesc{base.mode, std::clamp(base.unroll + 1, 1, 16)};
+        } else {
+            v[e * VARIANT_COUNT + 1] = VariantDesc{base.mode, std::clamp(base.unroll * 2, 1, 16)};
+            v[e * VARIANT_COUNT + 2] = VariantDesc{1 - base.mode, base.unroll};
+            v[e * VARIANT_COUNT + 3] = VariantDesc{1 - base.mode, std::clamp(base.unroll + 2, 1, 16)};
+        }
     }
     return v;
 }
@@ -1378,6 +1417,18 @@ static void RunCompilation(bool fresh) {
         g_state.history.push_back(Timestamp() + " cold: baseline compiled and measured");
     } else if (g_state.pending) {
         g_state.level++;
+        int oldScale = g_state.scale_pct;
+        int prevScale = oldScale;
+        if (g_state.last_drop_pct < 15.0 && g_state.last_p95_ms > 0.0 &&
+            g_state.last_p95_ms <= g_cfg.frame_ms * 1.4) prevScale += 10;
+        else if (g_state.last_drop_pct > 30.0 ||
+                 g_state.last_p95_ms > g_cfg.frame_ms * 2.5) prevScale -= 10;
+        g_state.scale_pct = std::clamp(prevScale, 60, 150);
+        char sh[160];
+        snprintf(sh, sizeof(sh), "%s pass=%d scale %d%% -> %d%% (p95=%.2fms drops=%.1f%%)",
+                 Timestamp().c_str(), g_state.level, oldScale,
+                 g_state.scale_pct, g_state.last_p95_ms, g_state.last_drop_pct);
+        g_state.history.push_back(sh);
         int accepted = 0, rolled = 0;
         for (int e = 0; e < EFFECT_COUNT; e++) {
             int ctrlTool = g_state.champTool[e];
@@ -1600,8 +1651,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     UpdateWindow(g_hwnd);
 
     SetStatus("Старт: анализ аппаратного обеспечения...");
-    CreateBuffers(g_cfg.base_w, g_cfg.base_h);
+    CreateScratch(g_cfg.base_w, g_cfg.base_h);
     RunCompilation(fresh);
+    int runW = std::max(64, g_cfg.base_w * g_state.scale_pct / 100);
+    int runH = std::max(36, g_cfg.base_h * g_state.scale_pct / 100);
+    CreateFrameBuffers(runW, runH);
 
     g_ready = true;
     SetStatus("RUN");

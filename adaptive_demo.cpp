@@ -23,13 +23,15 @@
 
 static const int EFFECT_COUNT = 4;
 static const int VARIANT_COUNT = 4;
-static const int TOOL_COUNT = 3;
+static const int TOOL_COUNT = 5;
 static const int LUT_SIZE = 1024;
 
-// Three compilation tiers are benchmarked as well as the code variants.
-static const char* TOOL_NAMES[TOOL_COUNT] = {"O3", "native", "fast"};
+// Five compilation tiers are benchmarked as well as the code variants.
+// 0-2: g++ tiers, 3: clang++, 4: Rust cdylib (raymarch kernels).
+static const char* TOOL_NAMES[TOOL_COUNT] = {"O3", "native", "fast", "clang", "rust"};
 static const char* TOOL_FLAGS[TOOL_COUNT] = {
-    "-O3", "-O3 -march=native", "-O3 -march=native -ffast-math"
+    "-O3", "-O3 -march=native", "-O3 -march=native -ffast-math",
+    "-O3 -march=native -ffast-math", "rustc -O -C target-cpu=native"
 };
 static const double ACCEPT_RATIO = 0.985; // accept only >=1.5% faster than control
 
@@ -846,37 +848,41 @@ static bool FileExists(const std::string& p) {
     return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-static std::wstring FindCompiler() {
+static std::wstring FindTool(const wchar_t* exeName, std::initializer_list<const wchar_t*> roots) {
     std::vector<std::wstring> candidates;
-    const wchar_t* names[] = {L"g++.exe", L"clang++.exe"};
-    const wchar_t* roots[] = {
-        L"C:\\msys64\\ucrt64\\bin\\", L"C:\\msys64\\mingw64\\bin\\",
-        L"C:\\MinGW\\bin\\", L"C:\\cygwin64\\bin\\", L""
-    };
-    for (const wchar_t* n : names) {
-        for (const wchar_t* r : roots) {
-            wchar_t buf[MAX_PATH] = {0};
-            if (SearchPathW(nullptr, n, nullptr, MAX_PATH, buf, nullptr)) {
-                std::wstring found(buf);
-                if (std::find(candidates.begin(), candidates.end(), found) == candidates.end())
-                    candidates.push_back(found);
-            }
-            std::wstring full = std::wstring(r) + n;
-            if (FileExists(std::string(full.begin(), full.end())) &&
-                std::find(candidates.begin(), candidates.end(), full) == candidates.end())
-                candidates.push_back(full);
+    for (const wchar_t* r : roots) {
+        wchar_t buf[MAX_PATH] = {0};
+        if (SearchPathW(nullptr, exeName, nullptr, MAX_PATH, buf, nullptr)) {
+            std::wstring found(buf);
+            if (std::find(candidates.begin(), candidates.end(), found) == candidates.end())
+                candidates.push_back(found);
         }
+        std::wstring full = std::wstring(r) + exeName;
+        if (FileExists(std::string(full.begin(), full.end())) &&
+            std::find(candidates.begin(), candidates.end(), full) == candidates.end())
+            candidates.push_back(full);
     }
     return candidates.empty() ? L"" : candidates[0];
 }
 
-static bool CompileDll(const std::wstring& compiler, const std::string& srcPath,
-                       const std::string& dllPath, const std::string& logPath,
-                       const std::string& extraFlags) {
-    std::wstring flags(extraFlags.begin(), extraFlags.end());
-    std::wstring cmd = L"\"" + compiler + L"\" -shared -static -std=c++17 " + flags + L" -o \"" +
-        std::wstring(dllPath.begin(), dllPath.end()) + L"\" \"" +
-        std::wstring(srcPath.begin(), srcPath.end()) + L"\"";
+static std::wstring FindCompiler() {
+    return FindTool(L"g++.exe", {L"C:\\msys64\\ucrt64\\bin\\", L"C:\\msys64\\mingw64\\bin\\",
+                                 L"C:\\MinGW\\bin\\", L"C:\\cygwin64\\bin\\", L""});
+}
+
+static std::wstring FindClang() {
+    return FindTool(L"clang++.exe", {L"C:\\msys64\\ucrt64\\bin\\", L"C:\\Program Files\\LLVM\\bin\\", L""});
+}
+
+static std::wstring FindRustc() {
+    std::wstring home;
+    wchar_t buf[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH))
+        home = std::wstring(buf) + L"\\.cargo\\bin\\";
+    return FindTool(L"rustc.exe", {home.c_str(), L"C:\\Program Files\\Rust stable\\bin\\", L""});
+}
+
+static bool RunProcess(const std::wstring& cmd, const std::string& logPath) {
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(0);
 
@@ -902,7 +908,177 @@ static bool CompileDll(const std::wstring& compiler, const std::string& srcPath,
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(hLog);
-    return code == 0 && FileExists(dllPath);
+    return code == 0;
+}
+
+static bool CompileDll(const std::wstring& compiler, const std::string& srcPath,
+                       const std::string& dllPath, const std::string& logPath,
+                       const std::string& extraFlags) {
+    std::wstring flags(extraFlags.begin(), extraFlags.end());
+    std::wstring cmd = L"\"" + compiler + L"\" -shared -static -std=c++17 " + flags + L" -o \"" +
+        std::wstring(dllPath.begin(), dllPath.end()) + L"\" \"" +
+        std::wstring(srcPath.begin(), srcPath.end()) + L"\"";
+    return RunProcess(cmd, logPath) && FileExists(dllPath);
+}
+
+static const char* RUST_KERNEL_SOURCE = R"RUST(
+// Rust raymarch kernel exported with C ABI for the adaptive compilation demo.
+#[repr(C)]
+pub struct KParams { fx: i32, fy: i32, fd: i32, speed: i32, shift: i32, seed: i32, maxit: i32 }
+
+#[inline(always)]
+fn dot(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 { a.0*b.0 + a.1*b.1 + a.2*b.2 }
+#[inline(always)]
+fn norm(a: (f32, f32, f32)) -> (f32, f32, f32) {
+    let l = 1.0 / dot(a, a).sqrt();
+    (a.0*l, a.1*l, a.2*l)
+}
+#[inline(always)]
+fn cross(a: (f32, f32, f32), b: (f32, f32, f32)) -> (f32, f32, f32) {
+    (a.1*b.2 - a.2*b.1, a.2*b.0 - a.0*b.2, a.0*b.1 - a.1*b.0)
+}
+#[inline(always)]
+fn palette(idx: i32) -> u32 {
+    let i = (idx & 255) as f32 / 256.0;
+    let tau = 6.28318530718_f32;
+    let r = (128.0 + 127.0 * (tau * i * 4.0).sin()) as u8;
+    let g = (128.0 + 127.0 * (tau * (i * 4.0 + 0.33)).sin()) as u8;
+    let b = (128.0 + 127.0 * (tau * (i * 4.0 + 0.66)).sin()) as u8;
+    0xFF00_0000u32 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+}
+#[inline(always)]
+fn sdf(q: (f32, f32, f32), sa: f32, ca: f32, bob: f32, orb: f32) -> f32 {
+    let ground = q.1 + 1.0;
+    let bx = q.0*ca - q.2*sa; let by = q.1 + bob; let bz = q.0*sa + q.2*ca;
+    let abx = bx.abs() - 0.8; let aby = by.abs() - 0.8; let abz = bz.abs() - 0.8;
+    let ax = abx.max(0.0); let ay = aby.max(0.0); let az = abz.max(0.0);
+    let mx = abx.max(aby.max(abz));
+    let boxd = (ax*ax + ay*ay + az*az).sqrt() + mx.min(0.0) - 0.2;
+    let rx = q.0*ca + q.2*sa; let ry = q.1 + 0.2; let rz = -q.0*sa + q.2*ca;
+    let rad = (rx*rx + rz*rz).sqrt() - 1.4;
+    let tor = (rad*rad + ry*ry).sqrt() - 0.35;
+    let sx = q.0 - 1.8*sa; let sy = q.1 - orb; let sz = q.2 - 1.8*ca;
+    let sph = (sx*sx + sy*sy + sz*sz).sqrt() - 0.45;
+    ground.min(boxd.min(tor.min(sph)))
+}
+#[inline(always)]
+fn normal(q: (f32, f32, f32), sa: f32, ca: f32, bob: f32, orb: f32) -> (f32, f32, f32) {
+    let e = 0.002_f32;
+    norm((sdf((q.0+e, q.1, q.2), sa, ca, bob, orb) - sdf((q.0-e, q.1, q.2), sa, ca, bob, orb),
+          sdf((q.0, q.1+e, q.2), sa, ca, bob, orb) - sdf((q.0, q.1-e, q.2), sa, ca, bob, orb),
+          sdf((q.0, q.1, q.2+e), sa, ca, bob, orb) - sdf((q.0, q.1, q.2-e), sa, ca, bob, orb)))
+}
+#[inline(always)]
+fn shadow(o: (f32, f32, f32), dir: (f32, f32, f32), sa: f32, ca: f32,
+          bob: f32, orb: f32, steps: i32) -> f32 {
+    let mut res = 1.0_f32; let mut t = 0.05_f32;
+    for _ in 0..steps {
+        let h = sdf((o.0 + dir.0*t, o.1 + dir.1*t, o.2 + dir.2*t), sa, ca, bob, orb);
+        res = res.min(8.0*h/t);
+        t += h.max(0.02).min(0.3);
+        if res < 0.005 || t > 8.0 { break; }
+    }
+    res.max(0.0).min(1.0)
+}
+fn raymarch_impl<const U: i32>(dst: *mut u32, w: i32, h: i32, y0: i32, y1: i32,
+                              frame: i32, p: &KParams) {
+    let anim = frame as f32 * 0.01 * p.speed as f32;
+    let sa = anim.sin(); let ca = anim.cos();
+    let bob = 0.3*anim.sin();
+    let orb = 0.2 + 0.6*(anim*1.3).cos();
+    let ro = (4.0*sa, 1.5 + 0.5*(anim*0.7).sin(), 4.0*ca);
+    let fwd = norm((-ro.0, -ro.1, -ro.2));
+    let right = norm(cross(fwd, (0.0, 1.0, 0.0)));
+    let up = cross(right, fwd);
+    let light = norm((0.6, 0.8, -0.4));
+    let steps = p.fx; let shadow_steps = p.fy;
+    let inv_h = 1.6 / h as f32;
+    let mut pal = [0u32; 256];
+    for k in 0..256 { pal[k] = palette(k as i32); }
+    unsafe {
+        for y in y0..y1 {
+            let row = dst.add((y as usize)*(w as usize));
+            let vv = (y as f32 - h as f32*0.5)*inv_h;
+            for x in 0..w {
+                let uu = (x as f32 - w as f32*0.5)*inv_h;
+                let rd = norm((fwd.0 + right.0*uu + up.0*vv,
+                               fwd.1 + right.1*uu + up.1*vv,
+                               fwd.2 + right.2*uu + up.2*vv));
+                let mut t = 0.0_f32; let mut hit = false; let mut i = 0;
+                while i < steps {
+                    let mut u = 0;
+                    while u < U && i + u < steps {
+                        let pos = (ro.0 + rd.0*t, ro.1 + rd.1*t, ro.2 + rd.2*t);
+                        let d = sdf(pos, sa, ca, bob, orb);
+                        if d < 0.0015 { hit = true; break; }
+                        t += d*0.85;
+                        if t > 25.0 { break; }
+                        u += 1;
+                    }
+                    i += U;
+                    if hit || t > 25.0 { break; }
+                }
+                let c = if hit {
+                    let pos = (ro.0 + rd.0*t, ro.1 + rd.1*t, ro.2 + rd.2*t);
+                    let n = normal(pos, sa, ca, bob, orb);
+                    let diff = dot(n, light).max(0.0);
+                    let sh = shadow((pos.0 + n.0*0.01, pos.1 + n.1*0.01, pos.2 + n.2*0.01),
+                                    light, sa, ca, bob, orb, shadow_steps);
+                    let nl = 2.0*dot(n, light);
+                    let refl = (nl*n.0 - light.0, nl*n.1 - light.1, nl*n.2 - light.2);
+                    let spec = (-dot(rd, refl)).max(0.0).powf(16.0);
+                    let fog = (-t*0.05).exp();
+                    let idx = ((pos.0*2.0 + pos.2*1.5 + pos.1 + frame as f32*0.01)*32.0)
+                        .abs() as i32 & 255;
+                    let base = pal[(idx & 255) as usize];
+                    let lum = (0.12 + 0.9*diff*sh + 0.5*spec)*fog;
+                    let r = ((base & 255) as f32*lum) as u32;
+                    let g = (((base >> 8) & 255) as f32*lum) as u32;
+                    let b = (((base >> 16) & 255) as f32*lum) as u32;
+                    0xFF00_0000u32 | (b.min(255) << 16) | (g.min(255) << 8) | r.min(255)
+                } else {
+                    let idx = ((uu + vv + frame as f32*0.01)*120.0).abs() as i32 & 255;
+                    let base = pal[(idx & 255) as usize];
+                    let sky = 0.28 + 0.12*rd.1;
+                    let r = ((base & 255) as f32*sky) as u32;
+                    let g = (((base >> 8) & 255) as f32*sky) as u32;
+                    let b = (((base >> 16) & 255) as f32*sky) as u32;
+                    0xFF00_0000u32 | (b.min(255) << 16) | (g.min(255) << 8) | r.min(255)
+                };
+                *row.add(x as usize) = c;
+            }
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn raymarch0(d: *mut u32, w: i32, h: i32, y0: i32, y1: i32,
+                                f: i32, p: *const KParams) {
+    raymarch_impl::<1>(d, w, h, y0, y1, f, unsafe { &*p });
+}
+#[no_mangle]
+pub extern "C" fn raymarch1(d: *mut u32, w: i32, h: i32, y0: i32, y1: i32,
+                                f: i32, p: *const KParams) {
+    raymarch_impl::<2>(d, w, h, y0, y1, f, unsafe { &*p });
+}
+#[no_mangle]
+pub extern "C" fn raymarch2(d: *mut u32, w: i32, h: i32, y0: i32, y1: i32,
+                                f: i32, p: *const KParams) {
+    raymarch_impl::<4>(d, w, h, y0, y1, f, unsafe { &*p });
+}
+#[no_mangle]
+pub extern "C" fn raymarch3(d: *mut u32, w: i32, h: i32, y0: i32, y1: i32,
+                                f: i32, p: *const KParams) {
+    raymarch_impl::<8>(d, w, h, y0, y1, f, unsafe { &*p });
+}
+)RUST";
+
+static bool CompileRust(const std::wstring& rustc, const std::string& srcPath,
+                        const std::string& dllPath, const std::string& logPath) {
+    std::wstring cmd = L"\"" + rustc + L"\" --crate-type cdylib -O -C opt-level=3 "
+        L"-C target-cpu=native -o \"" +
+        std::wstring(dllPath.begin(), dllPath.end()) + L"\" \"" +
+        std::wstring(srcPath.begin(), srcPath.end()) + L"\"";
+    return RunProcess(cmd, logPath) && FileExists(dllPath);
 }
 
 // ----------------------------------------------------------------------------
@@ -1227,7 +1403,7 @@ static void AppendTelemetryLog(uint64_t sessionFrames, double avgFps, double p95
     if (!exists) o << "time,session,level,frames,avg_fps,p95_ms,cpu_pct,mem_mb,kernel_mask,scale_pct,hot_effect,drop_pct\n";
     int mask = 0;
     for (int e = 0; e < EFFECT_COUNT; e++)
-        mask |= (g_tool[e] * VARIANT_COUNT + g_champ[e]) << (e * 4);
+        mask |= (g_tool[e] * VARIANT_COUNT + g_champ[e]) << (e * 5);
     o << Timestamp() << "," << g_state.sessions + 1 << "," << g_state.level << ","
       << sessionFrames << "," << avgFps << "," << p95 << "," << cpu << "," << mem << ","
       << mask << "," << scalePct << "," << hotEffect << "," << dropPct << "\n";
@@ -1288,21 +1464,21 @@ static std::vector<VariantDesc> BuildCandidateSet(const State& state, bool fresh
     return v;
 }
 
-static bool LoadVariantFunctions(int tool, const std::string& dllPath) {
+static bool LoadVariantFunctions(int tool, const std::string& dllPath, bool allowPartial) {
     g_dll[tool] = LoadLibraryA(dllPath.c_str());
     if (!g_dll[tool]) return false;
+    int loaded = 0;
     for (int e = 0; e < EFFECT_COUNT; e++) {
         for (int i = 0; i < VARIANT_COUNT; i++) {
             char n[32];
             snprintf(n, sizeof(n), "%s%d", KERNEL_NAMES[e], i);
             g_fn[tool][e][i] = reinterpret_cast<RenderFn>(GetProcAddress(g_dll[tool], n));
             g_variantHashes[tool][e][i] = g_fn[tool][e][i] ? 1 : 0;
+            if (g_fn[tool][e][i]) loaded++;
         }
     }
-    for (int e = 0; e < EFFECT_COUNT; e++)
-        for (int i = 0; i < VARIANT_COUNT; i++)
-            if (!g_fn[tool][e][i]) return false;
-    return true;
+    if (allowPartial) return loaded > 0;
+    return loaded == EFFECT_COUNT * VARIANT_COUNT;
 }
 
 static void LoadBuiltins() {
@@ -1344,8 +1520,11 @@ static void RunCompilation(bool fresh) {
             g_desc[e][i] = candidates[e * VARIANT_COUNT + i];
 
     std::wstring compiler = FindCompiler();
+    std::wstring clang = FindClang();
+    std::wstring rustc = FindRustc();
     std::string srcPath = g_genDir + "kernels_gen.cpp";
-    bool haveDll = false;
+    std::string rustPath = g_genDir + "rust_kernel.rs";
+    int compiledTools = 0;
 
     if (!compiler.empty()) {
         SetStatus(fresh ? "ХОЛОДНАЯ КОМПИЛЯЦИЯ: генерация исходного кода ядер..." :
@@ -1353,28 +1532,48 @@ static void RunCompilation(bool fresh) {
         std::ofstream src(srcPath, std::ios::binary);
         src << KernelSource(candidates);
         src.close();
+        std::ofstream rsrc(rustPath, std::ios::binary);
+        rsrc << RUST_KERNEL_SOURCE;
+        rsrc.close();
         for (int t = 0; t < TOOL_COUNT; t++) {
             std::string dllPath = g_genDir + "kernels_" + TOOL_NAMES[t] + ".dll";
             std::string logPath = g_genDir + "build_" + TOOL_NAMES[t] + ".log";
-            SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": " + TOOL_FLAGS[t]);
-            if (CompileDll(compiler, srcPath, dllPath, logPath, TOOL_FLAGS[t])) {
-                if (LoadVariantFunctions(t, dllPath)) haveDll = true;
+            bool ok = false;
+            if (t <= 2) {
+                SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": g++ " + TOOL_FLAGS[t]);
+                ok = CompileDll(compiler, srcPath, dllPath, logPath, TOOL_FLAGS[t]);
+            } else if (t == 3 && !clang.empty()) {
+                SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": clang++ " + TOOL_FLAGS[t]);
+                ok = CompileDll(clang, srcPath, dllPath, logPath, TOOL_FLAGS[t]);
+            } else if (t == 4 && !rustc.empty()) {
+                SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": rustc " + TOOL_FLAGS[t]);
+                ok = CompileRust(rustc, rustPath, dllPath, logPath);
             }
+            if (ok && LoadVariantFunctions(t, dllPath, t == 4)) compiledTools++;
         }
-        for (int t = 0; t < TOOL_COUNT; t++)
-            if (!g_fn[t][0][0])
+        // A tool whose DLL never loaded falls back to the primary kernels.
+        // A partially loaded tool (Rust: raymarch only) keeps its nulls so it
+        // is benchmarked only where it really has code.
+        for (int t = 1; t < TOOL_COUNT; t++)
+            if (!g_dll[t])
                 for (int e = 0; e < EFFECT_COUNT; e++)
                     for (int i = 0; i < VARIANT_COUNT; i++) {
                         g_fn[t][e][i] = g_fn[0][e][i];
                         g_variantHashes[t][e][i] = g_variantHashes[0][e][i];
                     }
+        bool primaryMissing = false;
+        for (int e = 0; e < EFFECT_COUNT && !primaryMissing; e++)
+            for (int i = 0; i < VARIANT_COUNT && !primaryMissing; i++)
+                if (!g_fn[0][e][i]) primaryMissing = true;
+        if (primaryMissing) LoadBuiltins();
     } else {
         SetStatus("КОМПИЛЯТОР НЕ НАЙДЕН: встроенные эталонные ядра");
         LoadBuiltins();
     }
-    g_compileNote = haveDll ? "runtime-compiled x3" : "fallback/builtin";
+    g_compileNote = compiledTools > 0 ? "runtime-compiled x" + std::to_string(compiledTools)
+                                      : "fallback/builtin";
 
-    SetStatus("БЕНЧМАРК: 3 набора флагов x 4 варианта на эффект...");
+    SetStatus("БЕНЧМАРК: 5 toolchain x 4 варианта на эффект...");
     int w = g_cfg.base_w, h = g_cfg.base_h;
     int reps = 120;
     double candMs[TOOL_COUNT][EFFECT_COUNT][VARIANT_COUNT] = {};
@@ -1382,27 +1581,49 @@ static void RunCompilation(bool fresh) {
     int bestIdx[EFFECT_COUNT] = {0, 0, 0, 0};
     int bestTool[EFFECT_COUNT] = {0, 0, 0, 0};
     uint64_t refHash[TOOL_COUNT][EFFECT_COUNT] = {};
+    for (int t = 0; t < TOOL_COUNT; t++)
+        for (int e = 0; e < EFFECT_COUNT; e++)
+            for (int i = 0; i < VARIANT_COUNT; i++) candMs[t][e][i] = 1e30;
 
-    for (int t = 0; t < TOOL_COUNT; t++) {
-        for (int e = 0; e < EFFECT_COUNT; e++) {
-            KParams p = MakeParams(e, 0);
-            int repsHere = (e == 3) ? 8 : reps;
-            for (int i = 0; i < VARIANT_COUNT; i++) {
-                BenchResult br = Benchmark(g_fn[t][e][i], g_scratch, w, h, 1, p, repsHere);
-                candMs[t][e][i] = br.ms;
-                if (refHash[t][e] == 0) refHash[t][e] = br.hash;
-                if (br.hash != refHash[t][e]) { candMs[t][e][i] = 1e30; continue; }
-                if (br.ms < best[e]) {
-                    best[e] = br.ms;
-                    bestIdx[e] = i;
-                    bestTool[e] = t;
+    // Two interleaved sweeps: later toolchains are not penalized by thermal
+    // drift or background load that would hit them first in a single sweep.
+    for (int sweep = 0; sweep < 2; sweep++) {
+        for (int t = 0; t < TOOL_COUNT; t++) {
+            for (int e = 0; e < EFFECT_COUNT; e++) {
+                KParams p = MakeParams(e, 0);
+                int repsHere = (e == 3) ? 8 : reps;
+                for (int i = 0; i < VARIANT_COUNT; i++) {
+                    if (!g_fn[t][e][i]) continue;
+                    BenchResult br = Benchmark(g_fn[t][e][i], g_scratch, w, h, 1, p, repsHere);
+                    if (refHash[t][e] == 0) refHash[t][e] = br.hash;
+                    if (br.hash != refHash[t][e]) { candMs[t][e][i] = 1e30; continue; }
+                    candMs[t][e][i] = std::min(candMs[t][e][i], br.ms);
                 }
             }
         }
     }
+    for (int t = 0; t < TOOL_COUNT; t++)
+        for (int e = 0; e < EFFECT_COUNT; e++)
+            for (int i = 0; i < VARIANT_COUNT; i++)
+                if (candMs[t][e][i] < best[e]) {
+                    best[e] = candMs[t][e][i];
+                    bestIdx[e] = i;
+                    bestTool[e] = t;
+                }
     for (int e = 0; e < EFFECT_COUNT; e++) {
         g_champ[e] = bestIdx[e];
         g_tool[e] = bestTool[e];
+        char mb[320];
+        int n = snprintf(mb, sizeof(mb), "%s bench %s:", Timestamp().c_str(), KERNEL_NAMES[e]);
+        for (int t = 0; t < TOOL_COUNT; t++) {
+            double bv = 1e30;
+            for (int i = 0; i < VARIANT_COUNT; i++) bv = std::min(bv, candMs[t][e][i]);
+            if (bv >= 1e29)
+                n += snprintf(mb + n, sizeof(mb) - n, " %s=-", TOOL_NAMES[t]);
+            else
+                n += snprintf(mb + n, sizeof(mb) - n, " %s=%.3f", TOOL_NAMES[t], bv);
+        }
+        g_state.history.push_back(mb);
     }
 
     if (fresh) {
@@ -1502,8 +1723,9 @@ static void RenderFrame(int64_t frameStart) {
     int frameInEffect = (int)(elapsed * 60 / 1000);
 
     KParams p = MakeParams(effect, frameInEffect);
-    RenderRows(g_fn[g_tool[effect]][effect][g_champ[effect]], (uint32_t*)g_bits, g_bufW, g_bufH,
-               frameInEffect, &p, g_cfg.threads);
+    RenderFn fn = g_fn[g_tool[effect]][effect][g_champ[effect]];
+    if (!fn) fn = g_fn[0][effect][g_champ[effect]]; // stale profile from a missing toolchain
+    RenderRows(fn, (uint32_t*)g_bits, g_bufW, g_bufH, frameInEffect, &p, g_cfg.threads);
     int64_t rt1 = NowTicks();
 
     HDC dc = g_hdcBack;
@@ -1687,3 +1909,4 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     delete[] g_scratch;
     return 0;
 }
+

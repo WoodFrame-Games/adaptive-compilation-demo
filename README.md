@@ -32,6 +32,7 @@ adaptive_demo.exe
 | `enforce_affinity` | 1 | процесс привязывается к одному доступному ядру |
 | `frames_for_recompile` | 12000 | кадров с момента прохода до следующей надписи |
 | `min_sessions` | 2 | сессий с момента прохода до следующей надписи |
+| `zero_start` | 0 | 1 = начать с одного базового уровня компиляции и открывать по уровню за проход |
 
 В HUD всегда видно и detected-железо, и выданный бюджет: `CPU 1/16 cores (budget 6% of machine)`, `RAM detected 32609 MB`, `RES 160x90 internal -> 960x541 window`.
 

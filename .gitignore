@@ -14,6 +14,9 @@ telemetry_log.csv
 *.log
 *.png
 
+# packaged test builds
+dist/
+
 # editor / OS
 .vscode/
 .idea/

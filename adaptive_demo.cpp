@@ -235,6 +235,7 @@ struct Config {
     int frames_for_recompile = 12000;
     int min_sessions = 2;
     bool enforce_affinity = true;
+    int zero_start = 0; // start with only the baseline tier, unlock one tier per pass
 };
 
 static Config LoadConfig(const std::string& path) {
@@ -268,6 +269,7 @@ static Config LoadConfig(const std::string& path) {
     c.frames_for_recompile = std::clamp(GetInt(lines, "frames_for_recompile", c.frames_for_recompile), 200, 10000000);
     c.min_sessions = std::clamp(GetInt(lines, "min_sessions", c.min_sessions), 1, 100);
     c.enforce_affinity = GetInt(lines, "enforce_affinity", 1) != 0;
+    c.zero_start = GetInt(lines, "zero_start", 0) != 0;
     return c;
 }
 
@@ -1851,6 +1853,16 @@ static void RunCompilation(bool fresh) {
         for (int i = 0; i < VARIANT_COUNT; i++)
             g_desc[e][i] = candidates[e * VARIANT_COUNT + i];
 
+    // zero_start: begin with the baseline tier only and unlock one more per pass.
+    const int toolLimit = g_cfg.zero_start ? std::min(TOOL_COUNT, 1 + g_state.level)
+                                          : TOOL_COUNT;
+    if (g_cfg.zero_start) {
+        char zh[160];
+        snprintf(zh, sizeof(zh), "%s zero start: %d/%d toolchain available at level %d",
+                 Timestamp().c_str(), toolLimit, TOOL_COUNT, g_state.level);
+        g_state.history.push_back(zh);
+    }
+
     std::wstring compiler = FindCompiler();
     std::wstring clang = FindClang();
     std::wstring rustc = FindRustc();
@@ -1867,7 +1879,7 @@ static void RunCompilation(bool fresh) {
         std::ofstream rsrc(rustPath, std::ios::binary);
         rsrc << RUST_KERNEL_SOURCE;
         rsrc.close();
-        for (int t = 0; t < TOOL_COUNT; t++) {
+        for (int t = 0; t < toolLimit; t++) {
             std::string dllPath = g_genDir + "kernels_" + TOOL_NAMES[t] + ".dll";
             std::string logPath = g_genDir + "build_" + TOOL_NAMES[t] + ".log";
             bool ok = false;
@@ -1899,7 +1911,7 @@ static void RunCompilation(bool fresh) {
         // A tool whose DLL never loaded falls back to the primary kernels.
         // A partially loaded tool (Rust: raymarch only) keeps its nulls so it
         // is benchmarked only where it really has code.
-        for (int t = 1; t < TOOL_COUNT; t++)
+        for (int t = 1; t < toolLimit; t++)
             if (!g_dll[t]) {
                 g_state.history.push_back(Timestamp() + " tool " + TOOL_NAMES[t] +
                                           " failed to build: using O3 kernels");
@@ -1936,7 +1948,7 @@ static void RunCompilation(bool fresh) {
     // Two interleaved sweeps: later toolchains are not penalized by thermal
     // drift or background load that would hit them first in a single sweep.
     for (int sweep = 0; sweep < 2; sweep++) {
-        for (int t = 0; t < TOOL_COUNT; t++) {
+        for (int t = 0; t < toolLimit; t++) {
             for (int e = 0; e < EFFECT_COUNT; e++) {
                 KParams p = MakeParams(e, 0);
                 int repsHere = (e == 3) ? 8 : reps;
@@ -1950,7 +1962,7 @@ static void RunCompilation(bool fresh) {
             }
         }
     }
-    for (int t = 0; t < TOOL_COUNT; t++)
+    for (int t = 0; t < toolLimit; t++)
         for (int e = 0; e < EFFECT_COUNT; e++)
             for (int i = 0; i < VARIANT_COUNT; i++)
                 if (candMs[t][e][i] < best[e]) {
@@ -1963,7 +1975,7 @@ static void RunCompilation(bool fresh) {
         g_tool[e] = bestTool[e];
         char mb[320];
         int n = snprintf(mb, sizeof(mb), "%s bench %s:", Timestamp().c_str(), KERNEL_NAMES[e]);
-        for (int t = 0; t < TOOL_COUNT; t++) {
+        for (int t = 0; t < toolLimit; t++) {
             double bv = 1e30;
             for (int i = 0; i < VARIANT_COUNT; i++) bv = std::min(bv, candMs[t][e][i]);
             if (bv >= 1e29)

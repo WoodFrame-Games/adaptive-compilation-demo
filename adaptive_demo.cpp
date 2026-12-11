@@ -1,0 +1,1635 @@
+// language: C++, file: adaptive_demo.cpp, target: Windows 11 (MSYS2 UCRT64 g++)
+// Adaptive Compilation System: self-compiling demoscene demo with runtime C++ codegen.
+// Build: g++ -mwindows -O2 -std=c++17 -static -o adaptive_demo.exe adaptive_demo.cpp -lpsapi
+
+#include <windows.h>
+#include <psapi.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <string>
+#include <vector>
+#include <array>
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <thread>
+#include <chrono>
+
+// ----------------------------------------------------------------------------
+// constants
+// ----------------------------------------------------------------------------
+
+static const int EFFECT_COUNT = 4;
+static const int VARIANT_COUNT = 4;
+static const int TOOL_COUNT = 3;
+static const int LUT_SIZE = 1024;
+
+// Three compilation tiers are benchmarked as well as the code variants.
+static const char* TOOL_NAMES[TOOL_COUNT] = {"O3", "native", "fast"};
+static const char* TOOL_FLAGS[TOOL_COUNT] = {
+    "-O3", "-O3 -march=native", "-O3 -march=native -ffast-math"
+};
+static const double ACCEPT_RATIO = 0.985; // accept only >=1.5% faster than control
+
+static const char* EFFECT_NAMES[EFFECT_COUNT] = {
+    "PLASMA / SIN-FIELD", "TUNNEL / POLAR", "JULIA / FIXED-POINT", "RAYMARCH / SDF WORLD"
+};
+
+static const char* KERNEL_NAMES[EFFECT_COUNT] = {
+    "plasma", "tunnel", "julia", "raymarch"
+};
+
+// ----------------------------------------------------------------------------
+// small utilities
+// ----------------------------------------------------------------------------
+
+static LARGE_INTEGER g_qpcFreq;
+
+static int64_t NowTicks() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+static double TicksToMs(int64_t d) {
+    return (double)d * 1000.0 / (double)g_qpcFreq.QuadPart;
+}
+
+static uint64_t HashBuffer(const uint32_t* p, size_t count) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < count; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::string Trim(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static std::vector<std::string> ReadLines(const std::string& path) {
+    std::vector<std::string> out;
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) out.push_back(line);
+    return out;
+}
+
+static std::string GetKey(const std::vector<std::string>& lines, const char* key, const char* def) {
+    std::string k(key);
+    for (const auto& line : lines) {
+        std::string l = Trim(line);
+        if (l.empty() || l[0] == ';' || l[0] == '#' || l[0] == '[') continue;
+        size_t p = l.find('=');
+        if (p == std::string::npos) continue;
+        if (Trim(l.substr(0, p)) == k) return Trim(l.substr(p + 1));
+    }
+    return def;
+}
+
+static std::vector<std::string> GetAllKey(const std::vector<std::string>& lines, const char* key) {
+    std::vector<std::string> out;
+    std::string k(key);
+    for (const auto& line : lines) {
+        std::string l = Trim(line);
+        if (l.empty() || l[0] == ';' || l[0] == '#' || l[0] == '[') continue;
+        size_t p = l.find('=');
+        if (p != std::string::npos && Trim(l.substr(0, p)) == k) out.push_back(Trim(l.substr(p + 1)));
+    }
+    return out;
+}
+
+static int GetInt(const std::vector<std::string>& lines, const char* key, int def) {
+    return std::atoi(GetKey(lines, key, std::to_string(def).c_str()).c_str());
+}
+
+static double GetDouble(const std::vector<std::string>& lines, const char* key, double def) {
+    return std::atof(GetKey(lines, key, std::to_string(def).c_str()).c_str());
+}
+
+static std::string ExeDir() {
+    char buf[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    std::string p(buf);
+    size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? std::string(".\\") : p.substr(0, slash + 1);
+}
+
+static void EnsureDir(const std::string& path) {
+    CreateDirectoryA(path.c_str(), nullptr);
+}
+
+static std::string Timestamp() {
+    time_t t = time(nullptr);
+    char b[32];
+    struct tm lt;
+    localtime_s(&lt, &t);
+    strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &lt);
+    return b;
+}
+
+// ----------------------------------------------------------------------------
+// hardware discovery
+// ----------------------------------------------------------------------------
+
+struct Hardware {
+    int cores = 1;
+    int logical = 1;
+    uint64_t ram_mb = 0;
+    std::string cpu;
+    bool sse2 = false;
+    bool avx2 = false;
+    std::string fingerprint;
+};
+
+static void Cpuid(int out[4], int leaf, int sub) {
+#ifdef _MSC_VER
+    __cpuidex(out, leaf, sub);
+#else
+    __asm__ __volatile__("cpuid"
+        : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3])
+        : "a"(leaf), "c"(sub));
+#endif
+}
+
+static Hardware DetectHardware() {
+    Hardware h;
+    int regs[4] = {0, 0, 0, 0};
+    Cpuid(regs, 1, 0);
+    h.logical = (regs[1] >> 16) & 0xFF;
+    if (h.logical < 1) h.logical = 1;
+    h.sse2 = (regs[3] & (1u << 26)) != 0;
+    Cpuid(regs, 7, 0);
+    h.avx2 = (regs[1] & (1u << 5)) != 0;
+
+    char brand[65] = {0};
+    if ((regs[0] & 0x80000000u) != 0) {
+        Cpuid(regs, 0x80000000, 0);
+        if ((unsigned)regs[0] >= 0x80000004u) {
+            for (int leaf = 0x80000002; leaf <= 0x80000004; leaf++) {
+                Cpuid(regs, leaf, 0);
+                memcpy(brand + (leaf - 0x80000002) * 16, regs, 16);
+            }
+        }
+    }
+    h.cpu = Trim(std::string(brand));
+    if (h.cpu.empty()) h.cpu = "unknown CPU";
+
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    h.cores = (int)si.dwNumberOfProcessors;
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    GlobalMemoryStatusEx(&ms);
+    h.ram_mb = ms.ullTotalPhys >> 20;
+
+    char fp[128];
+    snprintf(fp, sizeof(fp), "%x-%d-%llu-%d", HashBuffer((const uint32_t*)h.cpu.c_str(),
+        (h.cpu.size() + 3) / 4) >> 32, h.cores,
+        (unsigned long long)h.ram_mb, h.avx2 ? 1 : 0);
+    h.fingerprint = fp;
+    return h;
+}
+
+// ----------------------------------------------------------------------------
+// configuration: deliberately starved resource budget
+// ----------------------------------------------------------------------------
+
+struct Config {
+    int threads = 1;
+    int cpu_percent = 6;
+    int mem_mb = 48;
+    int frame_ms = 8;
+    int base_w = 160;
+    int base_h = 90;
+    int frames_for_recompile = 12000;
+    int min_sessions = 2;
+    bool enforce_affinity = true;
+};
+
+static Config LoadConfig(const std::string& path) {
+    Config c;
+    std::ifstream f(path);
+    if (!f.good()) {
+        std::ofstream o(path);
+        o << "; Resource budget handed to the demo at launch.\n"
+          << "; The machine usually has far more - this is intentional.\n"
+          << "[budget]\n"
+          << "threads=1\n"
+          << "cpu_percent=6\n"
+          << "mem_mb=48\n"
+          << "frame_ms=8\n"
+          << "base_w=160\n"
+          << "base_h=90\n"
+          << "enforce_affinity=1\n"
+          << "[optimizer]\n"
+          << "frames_for_recompile=12000\n"
+          << "min_sessions=2\n";
+        o.close();
+        return c;
+    }
+    auto lines = ReadLines(path);
+    c.threads = std::clamp(GetInt(lines, "threads", c.threads), 1, 64);
+    c.cpu_percent = std::clamp(GetInt(lines, "cpu_percent", c.cpu_percent), 1, 100);
+    c.mem_mb = std::clamp(GetInt(lines, "mem_mb", c.mem_mb), 16, 4096);
+    c.frame_ms = std::clamp(GetInt(lines, "frame_ms", c.frame_ms), 1, 1000);
+    c.base_w = std::clamp(GetInt(lines, "base_w", c.base_w), 64, 1280);
+    c.base_h = std::clamp(GetInt(lines, "base_h", c.base_h), 36, 720);
+    c.frames_for_recompile = std::clamp(GetInt(lines, "frames_for_recompile", c.frames_for_recompile), 200, 10000000);
+    c.min_sessions = std::clamp(GetInt(lines, "min_sessions", c.min_sessions), 1, 100);
+    c.enforce_affinity = GetInt(lines, "enforce_affinity", 1) != 0;
+    return c;
+}
+
+static void ApplyBudget(const Config& c, const Hardware& h) {
+    HANDLE proc = GetCurrentProcess();
+    if (c.enforce_affinity) {
+        DWORD_PTR sysMask = 0, procMask = 0;
+        if (GetProcessAffinityMask(proc, &procMask, &sysMask) && procMask) {
+            DWORD_PTR target = 0;
+            int picked = 0;
+            for (int i = 0; i < 64 && picked < c.threads; i++) {
+                DWORD_PTR bit = (DWORD_PTR)1 << i;
+                if (procMask & bit) { target |= bit; picked++; }
+            }
+            if (target) SetProcessAffinityMask(proc, target);
+        }
+    }
+    SIZE_T minWs = (SIZE_T)c.mem_mb * 1024 * 1024 / 2;
+    SIZE_T maxWs = (SIZE_T)c.mem_mb * 1024 * 1024;
+    SetProcessWorkingSetSize(proc, minWs, maxWs);
+    (void)h;
+}
+
+// ----------------------------------------------------------------------------
+// persisted optimizer state
+// ----------------------------------------------------------------------------
+
+struct VariantDesc { int mode = 0; int unroll = 1; };
+
+struct State {
+    int version = 1;
+    std::string fingerprint;
+    int level = 0;
+    int pending = 0;
+    int sessions = 0;
+    uint64_t total_frames = 0;
+    // counters since the last actual compilation pass: they drive the prompt
+    uint64_t frames_since_pass = 0;
+    int sessions_since_pass = 0;
+    VariantDesc champ[EFFECT_COUNT];
+    int champTool[EFFECT_COUNT] = {0, 0, 0, 0};
+    int threads = 1;
+    double best_ms[EFFECT_COUNT] = {0, 0, 0};
+    std::vector<std::string> history;
+};
+
+static VariantDesc DefaultVariant(int effect) {
+    (void)effect;
+    return VariantDesc{0, 1};
+}
+
+static State LoadState(const std::string& path, const Hardware& hw, bool& fresh) {
+    State s;
+    fresh = false;
+    std::ifstream f(path);
+    if (!f.good()) { fresh = true; return s; }
+    auto lines = ReadLines(path);
+    s.version = GetInt(lines, "version", 1);
+    s.fingerprint = GetKey(lines, "fingerprint", "");
+    s.level = GetInt(lines, "level", 0);
+    s.pending = GetInt(lines, "pending", 0);
+    s.sessions = GetInt(lines, "sessions", 0);
+    s.total_frames = (uint64_t)strtoull(GetKey(lines, "total_frames", "0").c_str(), nullptr, 10);
+    s.frames_since_pass = (uint64_t)strtoull(GetKey(lines, "frames_since_pass", "0").c_str(), nullptr, 10);
+    s.sessions_since_pass = GetInt(lines, "sessions_since_pass", 0);
+    s.threads = GetInt(lines, "threads", 1);
+    for (int e = 0; e < EFFECT_COUNT; e++) {
+        char k1[32], k2[32], k3[32];
+        snprintf(k1, sizeof(k1), "champ%d_mode", e);
+        snprintf(k2, sizeof(k2), "champ%d_unroll", e);
+        snprintf(k3, sizeof(k3), "best%d_ms", e);
+        s.champ[e].mode = GetInt(lines, k1, 0);
+        s.champ[e].unroll = GetInt(lines, k2, 1);
+        s.best_ms[e] = GetDouble(lines, k3, 0.0);
+        char k4[32];
+        snprintf(k4, sizeof(k4), "champTool%d", e);
+        s.champTool[e] = std::clamp(GetInt(lines, k4, 0), 0, TOOL_COUNT - 1);
+    }
+    s.history = GetAllKey(lines, "history");
+    if (s.version != 1 || s.fingerprint != hw.fingerprint) {
+        // hardware changed: accumulated measurements no longer describe this machine
+        State reset;
+        reset.fingerprint = hw.fingerprint;
+        reset.threads = s.threads;
+        fresh = true;
+        return reset;
+    }
+    return s;
+}
+
+static void SaveState(const std::string& path, const State& s) {
+    std::ofstream o(path, std::ios::trunc);
+    o << "[state]\n";
+    o << "version=1\n";
+    o << "fingerprint=" << s.fingerprint << "\n";
+    o << "level=" << s.level << "\n";
+    o << "pending=" << s.pending << "\n";
+    o << "sessions=" << s.sessions << "\n";
+    o << "total_frames=" << s.total_frames << "\n";
+    o << "frames_since_pass=" << s.frames_since_pass << "\n";
+    o << "sessions_since_pass=" << s.sessions_since_pass << "\n";
+    o << "threads=" << s.threads << "\n";
+    for (int e = 0; e < EFFECT_COUNT; e++) {
+        o << "champ" << e << "_mode=" << s.champ[e].mode << "\n";
+        o << "champ" << e << "_unroll=" << s.champ[e].unroll << "\n";
+        o << "champTool" << e << "=" << s.champTool[e] << "\n";
+        o << "best" << e << "_ms=" << s.best_ms[e] << "\n";
+    }
+    for (const auto& h : s.history) o << "history=" << h << "\n";
+}
+
+// ----------------------------------------------------------------------------
+// shared kernel ABI. Every generated and built-in kernel renders a row band.
+// ----------------------------------------------------------------------------
+
+struct KParams {
+    int32_t fx, fy, fd, speed, shift, seed, maxit;
+};
+
+typedef void(__cdecl* RenderFn)(uint32_t* dst, int w, int h, int y0, int y1,
+                                int frame, const KParams* p);
+
+static std::vector<int16_t> g_sin(LUT_SIZE);
+static std::vector<uint32_t> g_palette(256);
+
+static void InitTables() {
+    const double twoPi = 6.28318530717958647692;
+    for (int i = 0; i < LUT_SIZE; i++)
+        g_sin[i] = (int16_t)lround(sin(i * twoPi / LUT_SIZE) * 32767.0);
+    for (int i = 0; i < 256; i++) {
+        int r = (int)lround(128.0 + 127.0 * sin(twoPi * i * 4 / 256.0));
+        int g = (int)lround(128.0 + 127.0 * sin(twoPi * (i * 4 / 256.0 + 0.33)));
+        int b = (int)lround(128.0 + 127.0 * sin(twoPi * (i * 4 / 256.0 + 0.66)));
+        g_palette[i] = (uint32_t)(0xFF000000u | (b << 16) | (g << 8) | r);
+    }
+}
+
+static inline int IsqrtFixed(int v) {
+    if (v <= 0) return 0;
+    int r = 0, bit = 1 << 30;
+    while (bit > v) bit >>= 1;
+    while (bit) {
+        if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 1;
+    }
+    return r;
+}
+
+// Built-in fallback kernels (used only when no C++ compiler is available).
+static void __cdecl BuiltinPlasma(uint32_t* dst, int w, int h, int y0, int y1, int frame, const KParams* p) {
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        int ay = y * p->fy;
+        for (int x = 0; x < w; x++) {
+            int v = g_sin[(x * p->fx + frame * p->speed) & 1023]
+                  + g_sin[(ay + frame * p->speed / 2) & 1023]
+                  + g_sin[((x + y) * p->fd / 2 + frame * p->speed * 3 / 4) & 1023]
+                  + g_sin[((x * x + y * y) / 16 - frame * p->speed) & 1023];
+            row[x] = g_palette[((((v >> 2) + 32768) >> p->shift) & 255)];
+        }
+    }
+}
+
+static void __cdecl BuiltinTunnel(uint32_t* dst, int w, int h, int y0, int y1, int frame, const KParams* p) {
+    int cx = w / 2, cy = h / 2;
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        int dy = y - cy;
+        for (int x = 0; x < w; x++) {
+            int dx = x - cx;
+            int dist = IsqrtFixed(dx * dx + dy * dy);
+            int ang = (int)(atan2((double)dy, (double)dx) * 162.9746617261);
+            int tx = ((ang + 1024) & 1023) >> 4;
+            int ty = (dist * p->fx + frame * p->speed) & 63;
+            row[x] = g_palette[(tx * 7 + ty * 11 + frame * 2) & 255]
+                   ^ (g_palette[(ty * 4 + tx * 3) & 255] >> 1);
+        }
+    }
+}
+
+static void __cdecl BuiltinJulia(uint32_t* dst, int w, int h, int y0, int y1, int frame, const KParams* p) {
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        int64_t zi0 = (int64_t)(y - h / 2) * p->fx;
+        for (int x = 0; x < w; x++) {
+            int64_t zr = (int64_t)(x - w / 2) * p->fx;
+            int64_t zi = zi0;
+            int i = 0;
+            for (; i < p->maxit; i++) {
+                int64_t zr2 = (zr * zr) >> 16;
+                int64_t zi2 = (zi * zi) >> 16;
+                if (zr2 + zi2 > (4 << 16)) break;
+                zi = ((2 * zr * zi) >> 16) + p->fd;
+                zr = zr2 - zi2 + p->fy;
+            }
+            row[x] = g_palette[(i * 11 + frame * 2 + (int)(zr >> 12)) & 255];
+        }
+    }
+}
+
+struct HVec { float x, y, z; };
+static inline HVec HV(float a, float b, float c) { HVec v = {a, b, c}; return v; }
+static inline float HDot(HVec a, HVec b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+static inline HVec HCross(HVec a, HVec b) {
+    HVec v = {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+    return v;
+}
+static inline HVec HNorm(HVec a) {
+    float l = 1.0f / sqrtf(HDot(a, a));
+    HVec v = {a.x*l, a.y*l, a.z*l};
+    return v;
+}
+static inline int HClamp(float v) { int i = (int)v; return i < 0 ? 0 : (i > 255 ? 255 : i); }
+
+static void __cdecl BuiltinRaymarch(uint32_t* dst, int w, int h, int y0, int y1,
+                                    int frame, const KParams* p) {
+    const float anim = frame * 0.01f * (float)p->speed;
+    const float sa = sinf(anim), ca = cosf(anim);
+    const float bob = 0.3f * sinf(anim);
+    const float orbY = 0.2f + 0.6f * cosf(anim * 1.3f);
+    const HVec ro = HV(4.0f*sa, 1.5f + 0.5f*sinf(anim*0.7f), 4.0f*ca);
+    const HVec fwd = HNorm(HV(-ro.x, -ro.y, -ro.z));
+    const HVec right = HNorm(HCross(fwd, HV(0, 1, 0)));
+    const HVec up = HCross(right, fwd);
+    const HVec light = HNorm(HV(0.6f, 0.8f, -0.4f));
+    const int steps = p->fx, shadowSteps = p->fy;
+    const float invH = 1.6f / (float)h;
+    auto map = [&](HVec q) -> float {
+        const float ground = q.y + 1.0f;
+        const HVec b = HV(q.x*ca - q.z*sa, q.y + bob, q.x*sa + q.z*ca);
+        const HVec ab = HV(fabsf(b.x)-0.8f, fabsf(b.y)-0.8f, fabsf(b.z)-0.8f);
+        const float ax = fmaxf(ab.x, 0.0f), ay = fmaxf(ab.y, 0.0f), az = fmaxf(ab.z, 0.0f);
+        const float box = sqrtf(ax*ax + ay*ay + az*az)
+                        + fminf(fmaxf(ab.x, fmaxf(ab.y, ab.z)), 0.0f) - 0.2f;
+        const HVec r = HV(q.x*ca + q.z*sa, q.y + 0.2f, -q.x*sa + q.z*ca);
+        const float rad = sqrtf(r.x*r.x + r.z*r.z) - 1.4f;
+        const float tor = sqrtf(rad*rad + r.y*r.y) - 0.35f;
+        const HVec s = HV(q.x - 1.8f*sa, q.y - orbY, q.z - 1.8f*ca);
+        const float sph = sqrtf(HDot(s, s)) - 0.45f;
+        return fminf(fminf(box, tor), fminf(sph, ground));
+    };
+    auto normal = [&](HVec q) -> HVec {
+        const float e = 0.002f;
+        const HVec n = HV(map(HV(q.x+e, q.y, q.z)) - map(HV(q.x-e, q.y, q.z)),
+                          map(HV(q.x, q.y+e, q.z)) - map(HV(q.x, q.y-e, q.z)),
+                          map(HV(q.x, q.y, q.z+e)) - map(HV(q.x, q.y, q.z-e)));
+        return HNorm(n);
+    };
+    auto shadow = [&](HVec o, HVec dir) -> float {
+        float res = 1.0f, t = 0.05f;
+        for (int i = 0; i < shadowSteps; i++) {
+            const float hh = map(HV(o.x + dir.x*t, o.y + dir.y*t, o.z + dir.z*t));
+            res = fminf(res, 8.0f * hh / t);
+            t += fminf(fmaxf(hh, 0.02f), 0.3f);
+            if (res < 0.005f || t > 8.0f) break;
+        }
+        return fminf(fmaxf(res, 0.0f), 1.0f);
+    };
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        const float vv = ((float)y - (float)h*0.5f) * invH;
+        for (int x = 0; x < w; x++) {
+            const float uu = ((float)x - (float)w*0.5f) * invH;
+            const HVec rd = HNorm(HV(fwd.x + right.x*uu + up.x*vv,
+                                     fwd.y + right.y*uu + up.y*vv,
+                                     fwd.z + right.z*uu + up.z*vv));
+            float t = 0.0f;
+            bool hit = false;
+            for (int i = 0; i < steps; i++) {
+                const HVec pos = HV(ro.x + rd.x*t, ro.y + rd.y*t, ro.z + rd.z*t);
+                const float d = map(pos);
+                if (d < 0.0015f) { hit = true; break; }
+                t += d * 0.85f;
+                if (t > 25.0f) break;
+            }
+            if (hit) {
+                const HVec pos = HV(ro.x + rd.x*t, ro.y + rd.y*t, ro.z + rd.z*t);
+                const HVec n = normal(pos);
+                const float diff = fmaxf(HDot(n, light), 0.0f);
+                const float sh = shadow(HV(pos.x + n.x*0.01f, pos.y + n.y*0.01f, pos.z + n.z*0.01f), light);
+                const float nl = 2.0f * HDot(n, light);
+                const float spec = powf(fmaxf(-HDot(rd, HV(nl*n.x - light.x,
+                                                          nl*n.y - light.y,
+                                                          nl*n.z - light.z)), 0.0f), 16.0f);
+                const float fog = expf(-t * 0.05f);
+                const int idx = (int)fabsf((pos.x*2.0f + pos.z*1.5f + pos.y + (float)frame*0.01f)*32.0f) & 255;
+                const uint32_t c = g_palette[idx];
+                const float lum = (0.12f + 0.9f*diff*sh + 0.5f*spec) * fog;
+                row[x] = (uint32_t)(0xFF000000u
+                    | ((unsigned)HClamp((float)((c >> 16) & 255)*lum) << 16)
+                    | ((unsigned)HClamp((float)((c >> 8) & 255)*lum) << 8)
+                    | (unsigned)HClamp((float)(c & 255)*lum));
+            } else {
+                const int idx = (int)fabsf((uu + vv + (float)frame*0.01f)*120.0f) & 255;
+                const uint32_t c = g_palette[idx];
+                const float sky = 0.28f + 0.12f*rd.y;
+                row[x] = (uint32_t)(0xFF000000u
+                    | ((unsigned)HClamp((float)((c >> 16) & 255)*sky) << 16)
+                    | ((unsigned)HClamp((float)((c >> 8) & 255)*sky) << 8)
+                    | (unsigned)HClamp((float)(c & 255)*sky));
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// runtime C++ source generation
+// ----------------------------------------------------------------------------
+
+static std::string KernelSource(const std::vector<VariantDesc>& variants) {
+    std::ostringstream o;
+    o << "// AUTO-GENERATED by adaptive_demo.exe - do not edit.\n";
+    o << "// Generation timestamp: " << Timestamp() << "\n";
+    o << "#include <cstdint>\n#include <cmath>\n\n";
+    o << "struct KParams { int32_t fx, fy, fd, speed, shift, seed, maxit; };\n";
+    o << "static const int16_t S[1024] = {";
+    for (int i = 0; i < LUT_SIZE; i++) {
+        if (i % 32 == 0) o << "\n";
+        o << g_sin[i] << ",";
+    }
+    o << "\n};\n";
+    o << "static const uint32_t P[256] = {";
+    for (int i = 0; i < 256; i++) {
+        if (i % 16 == 0) o << "\n";
+        o << "0x";
+        o.width(8); o.fill('0');
+        o << std::hex << std::uppercase << g_palette[i] << std::dec << ",";
+    }
+    o << "\n};\n\n";
+    o << R"KERNEL(
+static inline int isqrt_fixed(int v) {
+    if (v <= 0) return 0;
+    int r = 0, bit = 1 << 30;
+    while (bit > v) bit >>= 1;
+    while (bit) {
+        if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 1;
+    }
+    return r;
+}
+
+// MODE 0: direct per-pixel arithmetic.
+// MODE 1: incremental x phases; identical results, fewer multiplies.
+// UNROLL: inner stepping count, expanded by the optimizer at compile time.
+template<int MODE, int UNROLL>
+static void plasma_impl(uint32_t* dst, int w, int h, int y0, int y1,
+                        int frame, const KParams* p) {
+    const int sp = p->speed;
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        const int ay = y * p->fy;
+        const int s1 = (ay + frame * sp / 2) & 1023;
+        const int s3 = (y * y - frame * sp);
+        int x = 0, ph0 = 0, ph2 = 0, sq = 0;
+        for (int xe = 0; xe < w; xe += UNROLL) {
+            for (int u = 0; u < UNROLL && x < w; u++, x++) {
+                int a, b, c;
+                if constexpr (MODE == 0) {
+                    a = (x * p->fx + frame * sp) & 1023;
+                    b = ((x + y) * p->fd / 2 + frame * sp * 3 / 4) & 1023;
+                    c = (x * x + y * y) / 16 - frame * sp;
+                } else {
+                    if (x == 0) {
+                        ph0 = frame * sp;
+                        ph2 = y * p->fd / 2 + frame * sp * 3 / 4;
+                        sq = y * y;
+                    } else {
+                        ph0 += p->fx;
+                        ph2 += p->fd / 2;
+                        sq += 2 * x - 1;
+                    }
+                    a = ph0 & 1023;
+                    b = ph2 & 1023;
+                    c = sq / 16 - frame * sp;
+                }
+                const int v = S[a] + S[s1] + S[b] + S[c & 1023];
+                row[x] = P[((((v >> 2) + 32768) >> p->shift) & 255)];
+            }
+        }
+    }
+}
+
+template<int MODE, int UNROLL>
+static void tunnel_impl(uint32_t* dst, int w, int h, int y0, int y1,
+                        int frame, const KParams* p) {
+    const int cx = w / 2, cy = h / 2;
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        const int dy = y - cy;
+        int x = 0, acc = 0;
+        for (int xe = 0; xe < w; xe += UNROLL) {
+            for (int u = 0; u < UNROLL && x < w; u++, x++) {
+                int dx = x - cx;
+                int dist;
+                if constexpr (MODE == 0) {
+                    dist = isqrt_fixed(dx * dx + dy * dy);
+                } else {
+                    if (x == 0) acc = dy * dy;
+                    else acc += 2 * dx - 1;
+                    dist = isqrt_fixed(acc);
+                }
+                const int ang = (int)(atan2((double)dy, (double)dx) * 162.9746617261);
+                const int tx = ((ang + 1024) & 1023) >> 4;
+                const int ty = (dist * p->fx + frame * p->speed) & 63;
+                row[x] = P[(tx * 7 + ty * 11 + frame * 2) & 255]
+                       ^ (P[(ty * 4 + tx * 3) & 255] >> 1);
+            }
+        }
+    }
+}
+
+template<int MODE, int UNROLL>
+static void julia_impl(uint32_t* dst, int w, int h, int y0, int y1,
+                       int frame, const KParams* p) {
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        const int64_t zi0 = (int64_t)(y - h / 2) * p->fx;
+        int x = 0;
+        int64_t zr = 0, zi = 0;
+        for (int xe = 0; xe < w; xe += UNROLL) {
+            for (int u = 0; u < UNROLL && x < w; u++, x++) {
+                if constexpr (MODE == 0) {
+                    zr = (int64_t)(x - w / 2) * p->fx;
+                    zi = zi0;
+                } else {
+                    if (x == 0) { zr = (int64_t)(x - w / 2) * p->fx; zi = zi0; }
+                    else zr += p->fx;
+                }
+                int64_t a = zr, b = zi, i = 0;
+                for (; i < p->maxit; i++) {
+                    const int64_t a2 = (a * a) >> 16;
+                    const int64_t b2 = (b * b) >> 16;
+                    if (a2 + b2 > (4 << 16)) break;
+                    b = ((2 * a * b) >> 16) + p->fd;
+                    a = a2 - b2 + p->fy;
+                }
+                row[x] = P[(int)((i * 11 + frame * 2 + (a >> 12)) & 255)];
+            }
+        }
+    }
+}
+
+// Heavy software 3D: signed-distance raymarcher with soft shadows and specular.
+// This is the load-heavy effect: ~100 SDF evaluations per pixel.
+struct Vec3 { float x, y, z; };
+static inline Vec3 V3(float a, float b, float c) { Vec3 v = {a, b, c}; return v; }
+static inline float Dot3(Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+static inline Vec3 Cross3(Vec3 a, Vec3 b) {
+    Vec3 v = {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+    return v;
+}
+static inline Vec3 Norm3(Vec3 a) {
+    float l = 1.0f / sqrtf(Dot3(a, a));
+    Vec3 v = {a.x*l, a.y*l, a.z*l};
+    return v;
+}
+static inline int Clamp255(float v) { int i = (int)v; return i < 0 ? 0 : (i > 255 ? 255 : i); }
+
+template<int MODE, int UNROLL>
+static void raymarch_impl(uint32_t* dst, int w, int h, int y0, int y1,
+                          int frame, const KParams* p) {
+    (void)MODE;
+    const float anim = frame * 0.01f * (float)p->speed;
+    const float sa = sinf(anim), ca = cosf(anim);
+    const float bob = 0.3f * sinf(anim);
+    const float orbY = 0.2f + 0.6f * cosf(anim * 1.3f);
+    const Vec3 ro = V3(4.0f*sa, 1.5f + 0.5f*sinf(anim*0.7f), 4.0f*ca);
+    const Vec3 fwd = Norm3(V3(-ro.x, -ro.y, -ro.z));
+    const Vec3 right = Norm3(Cross3(fwd, V3(0, 1, 0)));
+    const Vec3 up = Cross3(right, fwd);
+    const Vec3 light = Norm3(V3(0.6f, 0.8f, -0.4f));
+    const int steps = p->fx, shadowSteps = p->fy;
+    const float invH = 1.6f / (float)h;
+
+    auto map = [&](Vec3 q) -> float {
+        const float ground = q.y + 1.0f;
+        const Vec3 b = V3(q.x*ca - q.z*sa, q.y + bob, q.x*sa + q.z*ca);
+        const Vec3 ab = V3(fabsf(b.x)-0.8f, fabsf(b.y)-0.8f, fabsf(b.z)-0.8f);
+        const float ax = fmaxf(ab.x, 0.0f), ay = fmaxf(ab.y, 0.0f), az = fmaxf(ab.z, 0.0f);
+        const float box = sqrtf(ax*ax + ay*ay + az*az)
+                        + fminf(fmaxf(ab.x, fmaxf(ab.y, ab.z)), 0.0f) - 0.2f;
+        const Vec3 r = V3(q.x*ca + q.z*sa, q.y + 0.2f, -q.x*sa + q.z*ca);
+        const float rad = sqrtf(r.x*r.x + r.z*r.z) - 1.4f;
+        const float tor = sqrtf(rad*rad + r.y*r.y) - 0.35f;
+        const Vec3 s = V3(q.x - 1.8f*sa, q.y - orbY, q.z - 1.8f*ca);
+        const float sph = sqrtf(Dot3(s, s)) - 0.45f;
+        return fminf(fminf(box, tor), fminf(sph, ground));
+    };
+    auto normal = [&](Vec3 q) -> Vec3 {
+        const float e = 0.002f;
+        const Vec3 n = V3(map(V3(q.x+e, q.y, q.z)) - map(V3(q.x-e, q.y, q.z)),
+                          map(V3(q.x, q.y+e, q.z)) - map(V3(q.x, q.y-e, q.z)),
+                          map(V3(q.x, q.y, q.z+e)) - map(V3(q.x, q.y, q.z-e)));
+        return Norm3(n);
+    };
+    auto shadow = [&](Vec3 o, Vec3 dir) -> float {
+        float res = 1.0f, t = 0.05f;
+        for (int i = 0; i < shadowSteps; i++) {
+            const float hh = map(V3(o.x + dir.x*t, o.y + dir.y*t, o.z + dir.z*t));
+            res = fminf(res, 8.0f * hh / t);
+            t += fminf(fmaxf(hh, 0.02f), 0.3f);
+            if (res < 0.005f || t > 8.0f) break;
+        }
+        return fminf(fmaxf(res, 0.0f), 1.0f);
+    };
+
+    for (int y = y0; y < y1; y++) {
+        uint32_t* row = dst + (size_t)y * w;
+        const float vv = ((float)y - (float)h*0.5f) * invH;
+        for (int x = 0; x < w; x++) {
+            const float uu = ((float)x - (float)w*0.5f) * invH;
+            const Vec3 rd = Norm3(V3(fwd.x + right.x*uu + up.x*vv,
+                                     fwd.y + right.y*uu + up.y*vv,
+                                     fwd.z + right.z*uu + up.z*vv));
+            float t = 0.0f;
+            bool hit = false;
+            for (int i = 0; i < steps; i += UNROLL) {
+                for (int u = 0; u < UNROLL && i + u < steps; u++) {
+                    const Vec3 pos = V3(ro.x + rd.x*t, ro.y + rd.y*t, ro.z + rd.z*t);
+                    const float d = map(pos);
+                    if (d < 0.0015f) { hit = true; break; }
+                    t += d * 0.85f;
+                    if (t > 25.0f) break;
+                }
+                if (hit || t > 25.0f) break;
+            }
+            if (hit) {
+                const Vec3 pos = V3(ro.x + rd.x*t, ro.y + rd.y*t, ro.z + rd.z*t);
+                const Vec3 n = normal(pos);
+                const float diff = fmaxf(Dot3(n, light), 0.0f);
+                const float sh = shadow(V3(pos.x + n.x*0.01f, pos.y + n.y*0.01f, pos.z + n.z*0.01f), light);
+                const float nl = 2.0f * Dot3(n, light);
+                const float spec = powf(fmaxf(-Dot3(rd, V3(nl*n.x - light.x,
+                                                          nl*n.y - light.y,
+                                                          nl*n.z - light.z)), 0.0f), 16.0f);
+                const float fog = expf(-t * 0.05f);
+                const int idx = (int)fabsf((pos.x*2.0f + pos.z*1.5f + pos.y + (float)frame*0.01f)*32.0f) & 255;
+                const uint32_t c = P[idx];
+                const float lum = (0.12f + 0.9f*diff*sh + 0.5f*spec) * fog;
+                const int r = Clamp255((float)(c & 255) * lum);
+                const int g = Clamp255((float)((c >> 8) & 255) * lum);
+                const int b = Clamp255((float)((c >> 16) & 255) * lum);
+                row[x] = (uint32_t)(0xFF000000u | (b << 16) | (g << 8) | r);
+            } else {
+                const int idx = (int)fabsf((uu + vv + (float)frame*0.01f)*120.0f) & 255;
+                const uint32_t c = P[idx];
+                const float sky = 0.28f + 0.12f*rd.y;
+                row[x] = (uint32_t)(0xFF000000u
+                    | ((unsigned)Clamp255((float)((c >> 16) & 255)*sky) << 16)
+                    | ((unsigned)Clamp255((float)((c >> 8) & 255)*sky) << 8)
+                    | (unsigned)Clamp255((float)(c & 255)*sky));
+            }
+        }
+    }
+}
+)KERNEL";
+
+    for (int e = 0; e < EFFECT_COUNT; e++) {
+        for (int v = 0; v < VARIANT_COUNT; v++) {
+            const VariantDesc& d = variants[e * VARIANT_COUNT + v];
+            o << "extern \"C\" __declspec(dllexport) void " << KERNEL_NAMES[e] << v
+              << "(uint32_t* d, int w, int h, int y0, int y1, int f, const KParams* p) { "
+              << KERNEL_NAMES[e] << "_impl<" << d.mode << "," << d.unroll
+              << ">(d,w,h,y0,y1,f,p); }\n";
+        }
+    }
+    return o.str();
+}
+
+// ----------------------------------------------------------------------------
+// compiler discovery, compilation, module loading
+// ----------------------------------------------------------------------------
+
+static bool FileExists(const std::string& p) {
+    return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static std::wstring FindCompiler() {
+    std::vector<std::wstring> candidates;
+    const wchar_t* names[] = {L"g++.exe", L"clang++.exe"};
+    const wchar_t* roots[] = {
+        L"C:\\msys64\\ucrt64\\bin\\", L"C:\\msys64\\mingw64\\bin\\",
+        L"C:\\MinGW\\bin\\", L"C:\\cygwin64\\bin\\", L""
+    };
+    for (const wchar_t* n : names) {
+        for (const wchar_t* r : roots) {
+            wchar_t buf[MAX_PATH] = {0};
+            if (SearchPathW(nullptr, n, nullptr, MAX_PATH, buf, nullptr)) {
+                std::wstring found(buf);
+                if (std::find(candidates.begin(), candidates.end(), found) == candidates.end())
+                    candidates.push_back(found);
+            }
+            std::wstring full = std::wstring(r) + n;
+            if (FileExists(std::string(full.begin(), full.end())) &&
+                std::find(candidates.begin(), candidates.end(), full) == candidates.end())
+                candidates.push_back(full);
+        }
+    }
+    return candidates.empty() ? L"" : candidates[0];
+}
+
+static bool CompileDll(const std::wstring& compiler, const std::string& srcPath,
+                       const std::string& dllPath, const std::string& logPath,
+                       const std::string& extraFlags) {
+    std::wstring flags(extraFlags.begin(), extraFlags.end());
+    std::wstring cmd = L"\"" + compiler + L"\" -shared -static -std=c++17 " + flags + L" -o \"" +
+        std::wstring(dllPath.begin(), dllPath.end()) + L"\" \"" +
+        std::wstring(srcPath.begin(), srcPath.end()) + L"\"";
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = CreateFileA(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nullptr;
+    si.hStdOutput = hLog;
+    si.hStdError = hLog;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (!ok) { if (hLog) CloseHandle(hLog); return false; }
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hLog);
+    return code == 0 && FileExists(dllPath);
+}
+
+// ----------------------------------------------------------------------------
+// benchmark harness
+// ----------------------------------------------------------------------------
+
+static void RenderRows(RenderFn fn, uint32_t* dst, int w, int h, int frame,
+                       const KParams* p, int threads) {
+    int bands = std::max(1, std::min(threads, h));
+    std::vector<std::thread> pool;
+    for (int i = 1; i < bands; i++) {
+        int y0 = h * i / bands, y1 = h * (i + 1) / bands;
+        pool.emplace_back([fn, dst, w, h, y0, y1, frame, p]() {
+            fn(dst, w, h, y0, y1, frame, p);
+        });
+    }
+    fn(dst, w, h, 0, h / bands, frame, p);
+    for (auto& t : pool) t.join();
+}
+
+struct BenchResult { double ms = 0.0; uint64_t hash = 0; bool ok = true; };
+
+static BenchResult Benchmark(RenderFn fn, uint32_t* scratch, int w, int h,
+                             int threads, const KParams& p, int reps) {
+    for (int i = 0; i < 3; i++) fn(scratch, w, h, 0, h, i, &p);
+    std::vector<double> rounds;
+    uint64_t hash = 0;
+    for (int round = 0; round < 3; round++) {
+        int64_t t0 = NowTicks();
+        for (int i = 0; i < reps; i++) RenderRows(fn, scratch, w, h, 40 + i, &p, threads);
+        int64_t t1 = NowTicks();
+        rounds.push_back(TicksToMs(t1 - t0) / reps);
+        hash = HashBuffer(scratch, (size_t)w * h);
+    }
+    std::sort(rounds.begin(), rounds.end());
+    BenchResult r;
+    r.ms = rounds[1]; // median of three independent rounds
+    r.hash = hash;
+    return r;
+}
+
+// ----------------------------------------------------------------------------
+// window / renderer globals
+// ----------------------------------------------------------------------------
+
+static HWND g_hwnd = nullptr;
+static HDC g_hdcFrame = nullptr, g_hbmpFrameDc = nullptr;
+static HBITMAP g_hbmpFrame = nullptr;
+static void* g_bits = nullptr;
+static HDC g_hdcBack = nullptr;
+static HBITMAP g_hbmpBack = nullptr;
+static int g_cw = 0, g_ch = 0;
+static HFONT g_font = nullptr, g_fontBig = nullptr;
+
+static std::string g_status = "INIT";
+static bool g_ready = false;
+static bool g_running = true;
+
+static Config g_cfg;
+static Hardware g_hw;
+static State g_state;
+static std::string g_dir, g_genDir;
+static HMODULE g_dll[TOOL_COUNT] = {};
+static RenderFn g_fn[TOOL_COUNT][EFFECT_COUNT][VARIANT_COUNT] = {};
+static VariantDesc g_desc[EFFECT_COUNT][VARIANT_COUNT];
+static int g_champ[EFFECT_COUNT] = {0, 0, 0, 0};
+static int g_tool[EFFECT_COUNT] = {0, 0, 0, 0};
+static uint32_t* g_scratch = nullptr;
+static int g_bufW = 0, g_bufH = 0;
+static std::array<uint64_t, VARIANT_COUNT> g_variantHashes[TOOL_COUNT][EFFECT_COUNT] = {};
+
+static double g_fps = 0.0, g_fpsAvg = 0.0, g_renderMs = 0.0, g_totalMs = 0.0;
+static double g_cpuPct = 0.0, g_memMb = 0.0;
+static uint64_t g_frames = 0, g_drops = 0;
+static double g_worstMs = 0.0;
+static std::vector<double> g_graph(120, 0.0);
+static size_t g_graphPos = 0;
+static std::string g_compileNote = "";
+static std::string g_hotNote = "";
+static uint64_t g_startMs = 0;
+static int g_effect = EFFECT_COUNT - 1; // start on the heavy 3D scene; no auto-cycling
+
+struct Telemetry {
+    uint64_t frames = 0;
+    double sumRender = 0.0, sumTotal = 0.0;
+    std::array<uint64_t, EFFECT_COUNT> effFrames = {0, 0, 0};
+    std::array<double, EFFECT_COUNT> effSum = {0, 0, 0};
+    std::array<double, EFFECT_COUNT> effWorst = {0, 0, 0};
+    uint64_t drops = 0;
+    double worst = 0.0;
+};
+static Telemetry g_tel;
+
+static void SetStatus(const std::string& s, bool pump = true) {
+    g_status = s;
+    if (g_hwnd) {
+        InvalidateRect(g_hwnd, nullptr, TRUE);
+        UpdateWindow(g_hwnd);
+    }
+    if (pump) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+static void CreateBuffers(int w, int h) {
+    if (g_hdcFrame) { DeleteDC(g_hdcFrame); g_hdcFrame = nullptr; }
+    if (g_hbmpFrame) { DeleteObject(g_hbmpFrame); g_hbmpFrame = nullptr; }
+    g_bufW = w; g_bufH = h;
+    HDC dc = GetDC(g_hwnd);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down rows
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    g_hbmpFrame = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &g_bits, nullptr, 0);
+    g_hdcFrame = CreateCompatibleDC(dc);
+    SelectObject(g_hdcFrame, g_hbmpFrame);
+    ReleaseDC(g_hwnd, dc);
+    if (g_scratch) { delete[] g_scratch; g_scratch = nullptr; }
+    g_scratch = new uint32_t[(size_t)w * h];
+}
+
+static void ResizeBackbuffer(int w, int h) {
+    if (g_hdcBack) DeleteDC(g_hdcBack);
+    if (g_hbmpBack) DeleteObject(g_hbmpBack);
+    g_cw = w; g_ch = h;
+    HDC dc = GetDC(g_hwnd);
+    g_hdcBack = CreateCompatibleDC(dc);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = h; bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    g_hbmpBack = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, nullptr, nullptr, 0);
+    SelectObject(g_hdcBack, g_hbmpBack);
+    ReleaseDC(g_hwnd, dc);
+}
+
+static void DrawTextLine(HDC dc, const std::string& text, int x, int y, COLORREF color) {
+    std::wstring w = Utf8ToWide(text);
+    SetTextColor(dc, color);
+    TextOutW(dc, x, y, w.c_str(), (int)w.size());
+}
+
+static void DrawHud(HDC dc, int effect, int frame) {
+    HFONT old = (HFONT)SelectObject(dc, g_font);
+    SetBkMode(dc, TRANSPARENT);
+
+    const int bx = 12, by = 12, bw = 366, bh = 224;
+    RECT box{bx, by, bx + bw, by + bh};
+    HBRUSH br = CreateSolidBrush(RGB(5, 9, 16));
+    FillRect(dc, &box, br);
+    DeleteObject(br);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(38, 96, 128));
+    HPEN oldPen = (HPEN)SelectObject(dc, pen);
+    SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, bx, by, bx + bw, by + bh);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+
+    int y = by + 10;
+    const COLORREF CY = RGB(105, 230, 205);
+    const COLORREF GR = RGB(140, 190, 170);
+    const COLORREF YL = RGB(255, 210, 90);
+    const COLORREF RD = RGB(255, 110, 110);
+
+    DrawTextLine(dc, "ADAPTIVE COMPILATION SYSTEM  /  self-compiling demo", bx + 12, y, CY); y += 20;
+    char line[256];
+    snprintf(line, sizeof(line), "PASS %d   |   %s", g_state.level > 0 ? g_state.level : 1,
+             g_compileNote.empty() ? "baseline" : g_compileNote.c_str());
+    DrawTextLine(dc, line, bx + 12, y, GR); y += 18;
+
+    snprintf(line, sizeof(line), "CPU  %d/%d cores (budget %d%% of machine)   load %5.1f%%",
+             g_cfg.threads, g_hw.cores, g_cfg.cpu_percent, g_cpuPct);
+    DrawTextLine(dc, line, bx + 12, y, g_cpuPct > 90 ? YL : GR); y += 18;
+    snprintf(line, sizeof(line), "MEM  %.1f / %d MB budget   |   RAM detected %llu MB",
+             g_memMb, g_cfg.mem_mb, (unsigned long long)g_hw.ram_mb);
+    DrawTextLine(dc, line, bx + 12, y, GR); y += 18;
+    snprintf(line, sizeof(line), "RES  %dx%d internal -> %dx%d window", g_bufW, g_bufH, g_cw, g_ch);
+    DrawTextLine(dc, line, bx + 12, y, GR); y += 18;
+
+    snprintf(line, sizeof(line), "FPS  %6.1f   avg %6.1f   frame %6.2f ms", g_fps, g_fpsAvg, g_totalMs);
+    DrawTextLine(dc, line, bx + 12, y, g_totalMs > g_cfg.frame_ms ? YL : CY); y += 18;
+    snprintf(line, sizeof(line), "FRAME BUDGET %d ms   drops %4.1f%%   render %5.2f ms",
+             g_cfg.frame_ms, g_frames ? 100.0 * g_drops / g_frames : 0.0, g_renderMs);
+    DrawTextLine(dc, line, bx + 12, y, GR); y += 18;
+
+    const VariantDesc& d = g_desc[effect][g_champ[effect]];
+    snprintf(line, sizeof(line), "KERNEL %s%d t%d  mode %d / unroll %d  [from %s]",
+             KERNEL_NAMES[effect], g_champ[effect], g_tool[effect], d.mode, d.unroll,
+             (g_variantHashes[g_tool[effect]][effect][g_champ[effect]] != 0) ? "DLL" : "builtin");
+    DrawTextLine(dc, line, bx + 12, y, CY); y += 18;
+    snprintf(line, sizeof(line), "HOTSPOT %s   %s", g_hotNote.empty() ? "measuring..." : g_hotNote.c_str(),
+             g_state.pending ? "recompile queued" : "");
+    DrawTextLine(dc, line, bx + 12, y, GR); y += 18;
+
+    uint64_t total = g_state.frames_since_pass + g_tel.frames;
+    uint64_t need = (uint64_t)g_cfg.frames_for_recompile;
+    int sess = g_state.sessions_since_pass + 1;
+    snprintf(line, sizeof(line), "DATA  %llu / %llu frames   sessions %d/%d",
+             (unsigned long long)total, (unsigned long long)need, sess, g_cfg.min_sessions);
+    DrawTextLine(dc, line, bx + 12, y, total >= need && sess >= g_cfg.min_sessions ? YL : GR); y += 18;
+
+    int progress = (int)std::min<uint64_t>(100, total * 100 / std::max<uint64_t>(1, need));
+    RECT pr{bx + 12, y + 2, bx + 12 + (bw - 24) * progress / 100, y + 9};
+    HBRUSH pbr = CreateSolidBrush(total >= need ? RGB(255, 190, 60) : RGB(60, 180, 150));
+    FillRect(dc, &pr, pbr);
+    DeleteObject(pbr);
+    RECT track{bx + 12, y + 2, bx + bw - 12, y + 9};
+    HBRUSH tbr = CreateSolidBrush(RGB(24, 40, 52));
+    FillRect(dc, &track, tbr);
+    DeleteObject(tbr);
+    FillRect(dc, &pr, pbr = CreateSolidBrush(total >= need ? RGB(255, 190, 60) : RGB(60, 180, 150)));
+    DeleteObject(pbr);
+
+    // frame time scope
+    const int gx = g_cw - 212, gy = 12, gw = 200, gh = 74;
+    RECT gr{gx, gy, gx + gw, gy + gh};
+    HBRUSH gbr = CreateSolidBrush(RGB(5, 9, 16));
+    FillRect(dc, &gr, gbr);
+    DeleteObject(gbr);
+    DrawTextLine(dc, "FRAME TIME / 120f", gx + 8, gy + 5, CY);
+    HPEN gp = CreatePen(PS_SOLID, 1, RGB(50, 90, 110));
+    HPEN ogp = (HPEN)SelectObject(dc, gp);
+    MoveToEx(dc, gx + 6, gy + 66, nullptr);
+    LineTo(dc, gx + gw - 6, gy + 66);
+    SelectObject(dc, ogp);
+    DeleteObject(gp);
+    gp = CreatePen(PS_SOLID, 1, RGB(110, 240, 190));
+    ogp = (HPEN)SelectObject(dc, gp);
+    for (size_t i = 0; i < g_graph.size(); i++) {
+        size_t idx = (g_graphPos + i) % g_graph.size();
+        int px = gx + 6 + (int)(i * (gw - 12) / g_graph.size());
+        int py = gy + 64 - (int)std::min<double>(50.0, g_graph[idx] * 3.0);
+        if (i == 0) MoveToEx(dc, px, py, nullptr); else LineTo(dc, px, py);
+    }
+    SelectObject(dc, ogp);
+    DeleteObject(gp);
+
+    // effect title + scroller
+    SelectObject(dc, g_fontBig);
+    DrawTextLine(dc, EFFECT_NAMES[effect], g_cw / 2 - 170, g_ch - 84, RGB(210, 235, 255));
+    SelectObject(dc, g_font);
+    int secs = frame / 60;
+    snprintf(line, sizeof(line), "SCENE %d/%d  %02d:%02d  %s", effect + 1, EFFECT_COUNT,
+             secs / 60, secs % 60,
+             g_state.pending ? ">>> [R] RECOMPILE <<<" : ">>> self-compiling <<<");
+    DrawTextLine(dc, line, 16, g_ch - 30, GR);
+    snprintf(line, sizeof(line), "[R] recompile  [SPACE] effect  [ESC] exit");
+    DrawTextLine(dc, line, g_cw - 336, g_ch - 30, GR);
+
+    bool ready = !g_state.pending &&
+                 (g_state.frames_since_pass + g_tel.frames >= (uint64_t)g_cfg.frames_for_recompile) &&
+                 (g_state.sessions_since_pass + 1 >= g_cfg.min_sessions);
+    if (ready) {
+        const int pw = 730, ph = 74;
+        RECT pbox{g_cw / 2 - pw / 2, g_ch / 2 - 90, g_cw / 2 + pw / 2, g_ch / 2 - 90 + ph};
+        HBRUSH pbr2 = CreateSolidBrush(RGB(10, 12, 20));
+        FillRect(dc, &pbox, pbr2);
+        DeleteObject(pbr2);
+        bool lit = (frame / 30) % 2 == 0;
+        HPEN pp = CreatePen(PS_SOLID, 2, lit ? RGB(255, 200, 70) : RGB(110, 150, 170));
+        HPEN opp = (HPEN)SelectObject(dc, pp);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, pbox.left, pbox.top, pbox.right, pbox.bottom);
+        SelectObject(dc, opp);
+        DeleteObject(pp);
+        SelectObject(dc, g_fontBig);
+        DrawTextLine(dc, "ДАННЫХ ДОСТАТОЧНО — ПЕРЕЗАПУСК И НОВАЯ КОМПИЛЯЦИЯ [R]",
+                     g_cw / 2 - 334, g_ch / 2 - 70,
+                     lit ? RGB(255, 215, 90) : RGB(150, 190, 210));
+        SelectObject(dc, g_font);
+    }
+    SelectObject(dc, old);
+}
+
+static void PaintToWindow(HDC target) {
+    if (!g_hdcBack) return;
+    BitBlt(target, 0, 0, g_cw, g_ch, g_hdcBack, 0, 0, SRCCOPY);
+}
+
+static void UpdateCpuMemory() {
+    static FILETIME prevKernel{0, 0}, prevUser{0, 0};
+    static int64_t prevTick = 0;
+    static double accUsed = 0.0, accWallMs = 0.0;
+    FILETIME ct, et, kt, ut;
+    int64_t now = NowTicks();
+    if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+        if (prevTick != 0) {
+            auto val = [](const FILETIME& ft) { return (double)(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime); };
+            accUsed += (val(kt) - val(prevKernel)) + (val(ut) - val(prevUser));
+            accWallMs += TicksToMs(now - prevTick);
+        }
+        prevKernel = kt; prevUser = ut; prevTick = now;
+        // integrate over >=250 ms; short windows read as 0 on a lightly loaded core
+        if (accWallMs >= 250.0 && accWallMs > 0.0) {
+            double sample = std::clamp(100.0 * accUsed / (accWallMs * 10000.0),
+                                       0.0, 100.0 * (double)g_cfg.threads);
+            g_cpuPct = g_cpuPct > 0 ? g_cpuPct * 0.4 + sample * 0.6 : sample;
+            accUsed = 0.0; accWallMs = 0.0;
+        }
+    }
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+        g_memMb = pmc.WorkingSetSize / (1024.0 * 1024.0);
+}
+
+static void AppendTelemetryLog(uint64_t sessionFrames, double avgFps, double p95,
+                               double cpu, double mem) {
+    std::string path = g_dir + "telemetry_log.csv";
+    bool exists = FileExists(path);
+    std::ofstream o(path, std::ios::app);
+    if (!exists) o << "time,session,level,frames,avg_fps,p95_ms,cpu_pct,mem_mb,kernel_mask\n";
+    int mask = 0;
+    for (int e = 0; e < EFFECT_COUNT; e++)
+        mask |= (g_tool[e] * VARIANT_COUNT + g_champ[e]) << (e * 4);
+    o << Timestamp() << "," << g_state.sessions + 1 << "," << g_state.level << ","
+      << sessionFrames << "," << avgFps << "," << p95 << "," << cpu << "," << mem << ","
+      << mask << "\n";
+}
+
+static double CurrentP95() {
+    std::vector<double> v = g_graph;
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[(size_t)(v.size() * 0.95)];
+}
+
+static void FinishSession(bool scheduleRecompile) {
+    if (scheduleRecompile) g_state.pending = 1;
+    g_state.sessions++;
+    g_state.total_frames += g_tel.frames;
+    g_state.frames_since_pass += g_tel.frames;
+    g_state.sessions_since_pass++;
+    g_state.threads = g_cfg.threads;
+    AppendTelemetryLog(g_tel.frames, g_fpsAvg, CurrentP95(), g_cpuPct, g_memMb);
+    SaveState(g_dir + "optimizer_state.txt", g_state);
+}
+
+// ----------------------------------------------------------------------------
+// startup: generate -> compile -> load -> benchmark
+// ----------------------------------------------------------------------------
+
+static std::vector<VariantDesc> BuildCandidateSet(const State& state, bool fresh) {
+    std::vector<VariantDesc> v(EFFECT_COUNT * VARIANT_COUNT);
+    for (int e = 0; e < EFFECT_COUNT; e++) {
+        VariantDesc base = fresh ? DefaultVariant(e) : state.champ[e];
+        base.mode = std::clamp(base.mode, 0, 1);
+        base.unroll = std::clamp(base.unroll, 1, 16);
+        v[e * VARIANT_COUNT + 0] = base; // keep the champion as a control
+        v[e * VARIANT_COUNT + 1] = VariantDesc{base.mode, std::clamp(base.unroll * 2, 1, 16)};
+        v[e * VARIANT_COUNT + 2] = VariantDesc{1 - base.mode, base.unroll};
+        v[e * VARIANT_COUNT + 3] = VariantDesc{1 - base.mode, std::clamp(base.unroll + 2, 1, 16)};
+    }
+    return v;
+}
+
+static bool LoadVariantFunctions(int tool, const std::string& dllPath) {
+    g_dll[tool] = LoadLibraryA(dllPath.c_str());
+    if (!g_dll[tool]) return false;
+    for (int e = 0; e < EFFECT_COUNT; e++) {
+        for (int i = 0; i < VARIANT_COUNT; i++) {
+            char n[32];
+            snprintf(n, sizeof(n), "%s%d", KERNEL_NAMES[e], i);
+            g_fn[tool][e][i] = reinterpret_cast<RenderFn>(GetProcAddress(g_dll[tool], n));
+            g_variantHashes[tool][e][i] = g_fn[tool][e][i] ? 1 : 0;
+        }
+    }
+    for (int e = 0; e < EFFECT_COUNT; e++)
+        for (int i = 0; i < VARIANT_COUNT; i++)
+            if (!g_fn[tool][e][i]) return false;
+    return true;
+}
+
+static void LoadBuiltins() {
+    for (int i = 0; i < VARIANT_COUNT; i++) {
+        g_fn[0][0][i] = BuiltinPlasma;
+        g_fn[0][1][i] = BuiltinTunnel;
+        g_fn[0][2][i] = BuiltinJulia;
+        g_fn[0][3][i] = BuiltinRaymarch;
+        g_variantHashes[0][0][i] = g_variantHashes[0][1][i] =
+            g_variantHashes[0][2][i] = g_variantHashes[0][3][i] = 0;
+    }
+    for (int t = 1; t < TOOL_COUNT; t++)
+        for (int e = 0; e < EFFECT_COUNT; e++)
+            for (int i = 0; i < VARIANT_COUNT; i++) {
+                g_fn[t][e][i] = g_fn[0][e][i];
+                g_variantHashes[t][e][i] = g_variantHashes[0][e][i];
+            }
+}
+
+static KParams MakeParams(int effect, int frame) {
+    KParams p{};
+    switch (effect) {
+    case 0: p.fx = 3; p.fy = 2; p.fd = 4; p.speed = 2; break;
+    case 1: p.fx = 5; p.fy = 0; p.fd = 0; p.speed = 3; break;
+    case 2: p.fx = 3072; p.fy = -1400; p.fd = -2700; p.speed = 0; break;
+    default: p.fx = 72; p.fy = 16; p.fd = 0; p.speed = 1; break;
+    }
+    p.shift = 8;
+    p.seed = 1;
+    p.maxit = 24;
+    (void)frame;
+    return p;
+}
+
+static void RunCompilation(bool fresh) {
+    auto candidates = BuildCandidateSet(g_state, fresh);
+    for (int e = 0; e < EFFECT_COUNT; e++)
+        for (int i = 0; i < VARIANT_COUNT; i++)
+            g_desc[e][i] = candidates[e * VARIANT_COUNT + i];
+
+    std::wstring compiler = FindCompiler();
+    std::string srcPath = g_genDir + "kernels_gen.cpp";
+    bool haveDll = false;
+
+    if (!compiler.empty()) {
+        SetStatus(fresh ? "ХОЛОДНАЯ КОМПИЛЯЦИЯ: генерация исходного кода ядер..." :
+                          "НОВЫЙ ПРОХОД КОМПИЛЯЦИИ: генерация вариантов...");
+        std::ofstream src(srcPath, std::ios::binary);
+        src << KernelSource(candidates);
+        src.close();
+        for (int t = 0; t < TOOL_COUNT; t++) {
+            std::string dllPath = g_genDir + "kernels_" + TOOL_NAMES[t] + ".dll";
+            std::string logPath = g_genDir + "build_" + TOOL_NAMES[t] + ".log";
+            SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": " + TOOL_FLAGS[t]);
+            if (CompileDll(compiler, srcPath, dllPath, logPath, TOOL_FLAGS[t])) {
+                if (LoadVariantFunctions(t, dllPath)) haveDll = true;
+            }
+        }
+        for (int t = 0; t < TOOL_COUNT; t++)
+            if (!g_fn[t][0][0])
+                for (int e = 0; e < EFFECT_COUNT; e++)
+                    for (int i = 0; i < VARIANT_COUNT; i++) {
+                        g_fn[t][e][i] = g_fn[0][e][i];
+                        g_variantHashes[t][e][i] = g_variantHashes[0][e][i];
+                    }
+    } else {
+        SetStatus("КОМПИЛЯТОР НЕ НАЙДЕН: встроенные эталонные ядра");
+        LoadBuiltins();
+    }
+    g_compileNote = haveDll ? "runtime-compiled x3" : "fallback/builtin";
+
+    SetStatus("БЕНЧМАРК: 3 набора флагов x 4 варианта на эффект...");
+    int w = g_cfg.base_w, h = g_cfg.base_h;
+    int reps = 120;
+    double candMs[TOOL_COUNT][EFFECT_COUNT][VARIANT_COUNT] = {};
+    double best[EFFECT_COUNT] = {1e30, 1e30, 1e30, 1e30};
+    int bestIdx[EFFECT_COUNT] = {0, 0, 0, 0};
+    int bestTool[EFFECT_COUNT] = {0, 0, 0, 0};
+    uint64_t refHash[TOOL_COUNT][EFFECT_COUNT] = {};
+
+    for (int t = 0; t < TOOL_COUNT; t++) {
+        for (int e = 0; e < EFFECT_COUNT; e++) {
+            KParams p = MakeParams(e, 0);
+            int repsHere = (e == 3) ? 8 : reps;
+            for (int i = 0; i < VARIANT_COUNT; i++) {
+                BenchResult br = Benchmark(g_fn[t][e][i], g_scratch, w, h, 1, p, repsHere);
+                candMs[t][e][i] = br.ms;
+                if (refHash[t][e] == 0) refHash[t][e] = br.hash;
+                if (br.hash != refHash[t][e]) { candMs[t][e][i] = 1e30; continue; }
+                if (br.ms < best[e]) {
+                    best[e] = br.ms;
+                    bestIdx[e] = i;
+                    bestTool[e] = t;
+                }
+            }
+        }
+    }
+    for (int e = 0; e < EFFECT_COUNT; e++) {
+        g_champ[e] = bestIdx[e];
+        g_tool[e] = bestTool[e];
+    }
+
+    if (fresh) {
+        for (int e = 0; e < EFFECT_COUNT; e++) {
+            g_state.best_ms[e] = best[e];
+            g_state.champ[e] = g_desc[e][g_champ[e]];
+            g_state.champTool[e] = g_tool[e];
+        }
+        g_compileNote = "cold pass / 3 toolchains";
+        g_state.frames_since_pass = 0;
+        g_state.sessions_since_pass = 0;
+        g_state.history.push_back(Timestamp() + " cold: baseline compiled and measured");
+    } else if (g_state.pending) {
+        g_state.level++;
+        int accepted = 0, rolled = 0;
+        for (int e = 0; e < EFFECT_COUNT; e++) {
+            int ctrlTool = g_state.champTool[e];
+            double old = g_state.best_ms[e] > 0 ? g_state.best_ms[e] : candMs[ctrlTool][e][0];
+            double control = candMs[ctrlTool][e][0];
+            double mutant = 1e30;
+            int mutantTool = ctrlTool, mutantIdx = 0;
+            for (int t = 0; t < TOOL_COUNT; t++)
+                for (int i = 0; i < VARIANT_COUNT; i++) {
+                    if (t == ctrlTool && i == 0) continue;
+                    if (candMs[t][e][i] < mutant) {
+                        mutant = candMs[t][e][i];
+                        mutantTool = t;
+                        mutantIdx = i;
+                    }
+                }
+            // Search includes compiler flags. Require a real >=1.5% gain over control.
+            bool improved = mutant < control * ACCEPT_RATIO && mutant < old * 1.02;
+            bool regressed = control > old * 1.15;
+            int chosenTool = improved ? mutantTool : ctrlTool;
+            int chosenIdx = improved ? mutantIdx : 0;
+            double chosenMs = improved ? mutant : (regressed ? old : std::min(old, control));
+            g_champ[e] = chosenIdx;
+            g_tool[e] = chosenTool;
+            g_state.best_ms[e] = chosenMs;
+            g_state.champ[e] = g_desc[e][chosenIdx];
+            g_state.champTool[e] = chosenTool;
+            if (improved) accepted++;
+            if (regressed) rolled++;
+            char hb[360];
+            snprintf(hb, sizeof(hb), "%s pass=%d effect=%s old=%.3f control=%s:%.3f best_mutant=%s:%.3f new=%.3f mode=%d unroll=%d %s",
+                     Timestamp().c_str(), g_state.level, KERNEL_NAMES[e], old,
+                     TOOL_NAMES[ctrlTool], control, TOOL_NAMES[mutantTool], mutant, chosenMs,
+                     g_desc[e][chosenIdx].mode, g_desc[e][chosenIdx].unroll,
+                     improved ? "ACCEPTED" : regressed ? "ROLLBACK" : "KEPT");
+            g_state.history.push_back(hb);
+        }
+        g_compileNote = "pass " + std::to_string(g_state.level) + ": " +
+                        std::to_string(accepted) + " accepted, " + std::to_string(rolled) + " rollback";
+        g_state.pending = 0;
+        g_state.frames_since_pass = 0;
+        g_state.sessions_since_pass = 0;
+    } else {
+        // no recompile requested: run the persisted champion, never rewrite its baseline
+        for (int e = 0; e < EFFECT_COUNT; e++) {
+            g_tool[e] = g_state.champTool[e];
+            g_champ[e] = 0;
+            for (int i = 0; i < VARIANT_COUNT; i++)
+                if (g_desc[e][i].mode == g_state.champ[e].mode &&
+                    g_desc[e][i].unroll == g_state.champ[e].unroll) { g_champ[e] = i; break; }
+            g_state.champ[e] = g_desc[e][g_champ[e]];
+        }
+        g_compileNote = "profile reused";
+    }
+    g_state.fingerprint = g_hw.fingerprint;
+    g_state.threads = g_cfg.threads;
+    for (int e = 0; e < EFFECT_COUNT; e++)
+        if (g_state.champ[e].unroll < 1) g_state.champ[e] = g_desc[e][g_champ[e]];
+    SaveState(g_dir + "optimizer_state.txt", g_state);
+    SetStatus("ГОТОВО: запуск демки");
+}
+
+// ----------------------------------------------------------------------------
+// main frame
+// ----------------------------------------------------------------------------
+
+static void RenderFrame(int64_t frameStart) {
+    int64_t rt0 = NowTicks();
+    uint64_t elapsed = GetTickCount64() - g_startMs;
+    int effect = g_effect;
+    int frameInEffect = (int)(elapsed * 60 / 1000);
+
+    KParams p = MakeParams(effect, frameInEffect);
+    RenderRows(g_fn[g_tool[effect]][effect][g_champ[effect]], (uint32_t*)g_bits, g_bufW, g_bufH,
+               frameInEffect, &p, g_cfg.threads);
+    int64_t rt1 = NowTicks();
+
+    HDC dc = g_hdcBack;
+    SetStretchBltMode(dc, COLORONCOLOR);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = g_bufW; bi.bmiHeader.biHeight = -g_bufH; bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    StretchDIBits(dc, 0, 0, g_cw, g_ch, 0, 0, g_bufW, g_bufH,
+                  g_bits, &bi, DIB_RGB_COLORS, SRCCOPY);
+
+    int64_t t1 = NowTicks();
+    g_renderMs = TicksToMs(rt1 - rt0);
+    double total = TicksToMs(t1 - frameStart);
+    if (g_totalMs > 0) g_totalMs = g_totalMs * 0.9 + total * 0.1;
+    else g_totalMs = total;
+    double instFps = total > 0 ? 1000.0 / total : 0.0;
+    g_fps = g_fps * 0.9 + instFps * 0.1;
+    g_fpsAvg = g_frames ? (g_fpsAvg * g_frames + instFps) / (g_frames + 1) : instFps;
+    g_graph[g_graphPos] = total;
+    g_graphPos = (g_graphPos + 1) % g_graph.size();
+    if (total > g_cfg.frame_ms) g_drops++;
+    g_worstMs = std::max(g_worstMs, total);
+
+    g_tel.frames++;
+    g_tel.sumRender += g_renderMs;
+    g_tel.sumTotal += total;
+    g_tel.effFrames[effect]++;
+    g_tel.effSum[effect] += g_renderMs;
+    g_tel.effWorst[effect] = std::max(g_tel.effWorst[effect], g_renderMs);
+    if (total > g_tel.worst) g_tel.worst = total;
+    if (total > g_cfg.frame_ms) g_tel.drops++;
+
+    if ((g_frames & 31) == 0) {
+        int hot = 0;
+        for (int e = 1; e < EFFECT_COUNT; e++)
+            if (g_tel.effSum[e] / std::max<uint64_t>(1, g_tel.effFrames[e]) >
+                g_tel.effSum[hot] / std::max<uint64_t>(1, g_tel.effFrames[hot])) hot = e;
+        char hb[128];
+        snprintf(hb, sizeof(hb), "%s %.2f ms", EFFECT_NAMES[hot],
+                 g_tel.effSum[hot] / std::max<uint64_t>(1, g_tel.effFrames[hot]));
+        g_hotNote = hb;
+    }
+    if ((g_frames & 15) == 0) UpdateCpuMemory();
+
+    DrawHud(dc, effect, frameInEffect);
+    HDC win = GetDC(g_hwnd);
+    PaintToWindow(win);
+    ReleaseDC(g_hwnd, win);
+    g_frames++;
+}
+
+// ----------------------------------------------------------------------------
+// window procedure
+// ----------------------------------------------------------------------------
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        g_hwnd = hwnd;
+        g_font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        g_fontBig = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        if (!g_font) g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        if (!g_fontBig) g_fontBig = g_font;
+        ResizeBackbuffer(960, 540);
+        return 0;
+    case WM_SIZE: {
+        int w = LOWORD(lp), h = HIWORD(lp);
+        if (w > 0 && h > 0) ResizeBackbuffer(w, h);
+        return 0;
+    }
+    case WM_PAINT: {
+        if (!g_ready) {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT r;
+            GetClientRect(hwnd, &r);
+            FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            SelectObject(dc, g_font ? g_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+            SetTextColor(dc, RGB(110, 230, 200));
+            SetBkMode(dc, TRANSPARENT);
+            std::wstring s = Utf8ToWide(g_status);
+            TextOutW(dc, 40, r.bottom / 2 - 20, s.c_str(), (int)s.size());
+            TextOutW(dc, 40, r.bottom / 2 + 10, L"ADAPTIVE COMPILATION SYSTEM / boot sequence", 47);
+            EndPaint(hwnd, &ps);
+        } else {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            PaintToWindow(dc);
+            EndPaint(hwnd, &ps);
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == 'R') { FinishSession(true); g_running = false; PostQuitMessage(0); return 0; }
+        if (wp == VK_ESCAPE) { FinishSession(false); g_running = false; PostQuitMessage(0); return 0; }
+        if (wp == VK_SPACE) { g_effect = (g_effect + 1) % EFFECT_COUNT; g_startMs = GetTickCount64(); return 0; }
+        return 0;
+    case WM_CLOSE:
+        FinishSession(false);
+        g_running = false;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
+    QueryPerformanceFrequency(&g_qpcFreq);
+    g_dir = ExeDir();
+    g_genDir = g_dir + "generated" + "\\";
+    EnsureDir(g_genDir);
+    InitTables();
+
+    g_cfg = LoadConfig(g_dir + "demo_budget.ini");
+    g_hw = DetectHardware();
+    ApplyBudget(g_cfg, g_hw);
+
+    bool fresh = false;
+    g_state = LoadState(g_dir + "optimizer_state.txt", g_hw, fresh);
+    g_state.fingerprint = g_hw.fingerprint;
+
+    WNDCLASSW wc{};
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
+    wc.hbrBackground = CreateSolidBrush(RGB(4, 6, 12));
+    wc.lpszClassName = L"AdaptiveCompilationDemo";
+    if (!RegisterClassW(&wc)) return 1;
+
+    g_hwnd = CreateWindowExW(0, L"AdaptiveCompilationDemo",
+        L"ADAPTIVE COMPILATION SYSTEM — self-compiling demoscene demo",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 976, 580,
+        nullptr, nullptr, hInst, nullptr);
+    if (!g_hwnd) return 2;
+    ShowWindow(g_hwnd, SW_SHOW);
+    UpdateWindow(g_hwnd);
+
+    SetStatus("Старт: анализ аппаратного обеспечения...");
+    CreateBuffers(g_cfg.base_w, g_cfg.base_h);
+    RunCompilation(fresh);
+
+    g_ready = true;
+    SetStatus("RUN");
+    g_startMs = GetTickCount64();
+    int64_t last = NowTicks();
+    MSG msg;
+    while (g_running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { g_running = false; break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!g_running) break;
+        int64_t now = NowTicks();
+        RenderFrame(now);
+        last = now;
+        Sleep(0);
+    }
+    (void)last;
+
+    for (int t = 0; t < TOOL_COUNT; t++)
+        if (g_dll[t]) FreeLibrary(g_dll[t]);
+    if (g_font) DeleteObject(g_font);
+    if (g_fontBig) DeleteObject(g_fontBig);
+    if (g_hdcFrame) DeleteDC(g_hdcFrame);
+    if (g_hbmpFrame) DeleteObject(g_hbmpFrame);
+    if (g_hdcBack) DeleteDC(g_hdcBack);
+    if (g_hbmpBack) DeleteObject(g_hbmpBack);
+    delete[] g_scratch;
+    return 0;
+}

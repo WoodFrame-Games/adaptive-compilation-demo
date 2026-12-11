@@ -1,0 +1,21 @@
+# build artifacts
+*.exe
+*.dll
+*.o
+*.obj
+*.bin
+phone_bench
+phone_bench_fast
+
+# runtime-generated files and logs
+generated/
+optimizer_state.txt
+telemetry_log.csv
+*.log
+*.png
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

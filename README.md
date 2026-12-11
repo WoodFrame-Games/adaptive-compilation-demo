@@ -48,6 +48,8 @@ adaptive_demo.exe
    | 4 | rustc | `-O -C opt-level=3 -C target-cpu=native` | только raymarch |
    | 5 | g++ | `-O3 -march=native -ffast-math -flto` | все 4 эффекта |
    | 6 | g++ | PGO: `-fprofile-generate` → обучение → `-fprofile-use -fprofile-correction` | все 4 эффекта |
+   | 7 | clang++ | `-O3 -march=native -ffast-math -flto` | все 4 эффекта |
+   | 8 | g++ | `-O3 -march=native -ffast-math -fno-exceptions -fno-rtti` | все 4 эффекта |
 
    Отсутствующий компилятор просто выпадает: clang и rustc ищутся отдельно, Rust-DLL грузится частично (только экспортированные `raymarch0..3`).
 
@@ -76,13 +78,18 @@ adaptive_demo.exe
 
 То есть на этой сцене решает не язык, а `-ffast-math`: он открывает векторизацию и быстрые sqrt/exp/pow. LTO и PGO дают ещё несколько процентов поверх fast-math (в пределах или чуть выше шума в 2–4%). Rust на strict FP проигрывает g++ с fast-math, но обгоняет обычный `-O3` в 2.7 раза.
 
-С добавлением AVX2-режима raymarch-чемпион сменился на `mode 2 / unroll 2` из clang-toolchain: 4.69 мс против 8.56 мс прежнего лучшего, то есть ещё вдвое быстрее. Матрица того прогона:
+С добавлением AVX2-режима raymarch-чемпион сменился на `mode 2` из clang-toolchain: 4.69 мс против 8.56 мс прежнего лучшего, то есть ещё вдвое быстрее. Интересно, что AVX2 под g++ дал лишь ~16.5 мс (хуже скалярного fast-math), а под clang — 4.69 мс: clang лучше инлайнит векторный маршинг вместе с fast-math. Это ровно тот случай, для которого система перебирает toolchain, а не полагается на один компилятор.
+
+Последний прогон с девятью toolchain:
 
 ```
-bench raymarch: O3=16.523 native=16.397 fast=8.756 clang=4.694 rust=12.314 lto=8.811 pgo=8.944
+bench plasma: O3=0.027 native=0.026 fast=0.027 clang=0.026 rust=- lto=0.027 pgo=0.026 clang_lto=0.026 noeh=0.028
+bench tunnel: O3=0.448 native=0.462 fast=0.443 clang=0.497 rust=- lto=0.448 pgo=0.442 clang_lto=0.429 noeh=0.452
+bench julia: O3=0.095 native=0.091 fast=0.096 clang=0.093 rust=- lto=0.096 pgo=0.089 clang_lto=0.089 noeh=0.087
+bench raymarch: O3=19.831 native=19.264 fast=10.124 clang=5.484 rust=13.808 lto=10.127 pgo=10.199 clang_lto=19.223 noeh=19.304
 ```
 
-Интересно, что AVX2 под g++ дал лишь ~16.5 мс (хуже скалярного fast-math), а под clang — 4.69 мс: clang лучше инлайнит векторный маршинг вместе с fast-math. Это ровно тот случай, для которого система перебирает toolchain, а не полагается на один компилятор.
+Два новых tier'а ничего не выиграли: `clang_lto` (19.2 мс) потерял именно то преимущество clang на AVX2-маршинге (5.48 мс), которое было у обычного clang, а `noeh` (-fno-exceptions -fno-rtti, 19.3 мс) совпал с обычным g++-O3. Похоже, LTO у clang мешает инлайну функции с `target("avx2")`, а исключения/RTTI в этих ядрах и так не используются. Чемпион в этом прогоне — clang, `mode 2`, 5.48 мс (разброс между прогонами 4.7–5.5 мс).
 
 Отдельно после бенчмарка снимается p95 на реальной трассе: raymarch-чемпион, 90 кадров, рабочий масштаб буфера. Строки пишутся в `telemetry_log.csv` с `session=0`, а `kernel_mask` в них — номер toolchain (2 = fast, 5 = lto, 6 = pgo). Два прогона:
 

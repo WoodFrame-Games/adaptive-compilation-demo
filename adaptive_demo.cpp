@@ -23,18 +23,23 @@
 
 static const int EFFECT_COUNT = 4;
 static const int VARIANT_COUNT = 4;
-static const int TOOL_COUNT = 7;
+static const int TOOL_COUNT = 9;
 static const int LUT_SIZE = 1024;
 
-// Seven compilation tiers are benchmarked as well as the code variants.
+// Nine compilation tiers are benchmarked as well as the code variants.
 // 0-2: g++ tiers, 3: clang++, 4: Rust cdylib (raymarch kernels),
-// 5: g++ with link-time optimization, 6: g++ with profile-guided optimization.
-static const char* TOOL_NAMES[TOOL_COUNT] = {"O3", "native", "fast", "clang", "rust", "lto", "pgo"};
+// 5: g++ with link-time optimization, 6: g++ with profile-guided optimization,
+// 7: clang++ with link-time optimization, 8: g++ without exceptions/RTTI.
+static const char* TOOL_NAMES[TOOL_COUNT] = {
+    "O3", "native", "fast", "clang", "rust", "lto", "pgo", "clang_lto", "noeh"
+};
 static const char* TOOL_FLAGS[TOOL_COUNT] = {
     "-O3", "-O3 -march=native", "-O3 -march=native -ffast-math",
     "-O3 -march=native -ffast-math", "rustc -O -C target-cpu=native",
     "-O3 -march=native -ffast-math -flto",
-    "pgo: -fprofile-generate -> train -> -fprofile-use"
+    "pgo: -fprofile-generate -> train -> -fprofile-use",
+    "-O3 -march=native -ffast-math -flto",
+    "-O3 -march=native -ffast-math -fno-exceptions -fno-rtti"
 };
 static const double ACCEPT_RATIO = 0.985; // accept only >=1.5% faster than control
 
@@ -1604,7 +1609,7 @@ static void AppendTelemetryLog(uint64_t sessionFrames, double avgFps, double p95
     if (!exists) o << "time,session,level,frames,avg_fps,p95_ms,cpu_pct,mem_mb,kernel_mask,scale_pct,hot_effect,drop_pct\n";
     int mask = 0;
     for (int e = 0; e < EFFECT_COUNT; e++)
-        mask |= (g_tool[e] * VARIANT_COUNT + g_champ[e]) << (e * 5);
+        mask |= (g_tool[e] * VARIANT_COUNT + g_champ[e]) << (e * 6);
     o << Timestamp() << "," << g_state.sessions + 1 << "," << g_state.level << ","
       << sessionFrames << "," << avgFps << "," << p95 << "," << cpu << "," << mem << ","
       << mask << "," << scalePct << "," << hotEffect << "," << dropPct << "\n";
@@ -1857,7 +1862,7 @@ static void RunCompilation(bool fresh) {
             if (t <= 2) {
                 SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": g++ " + TOOL_FLAGS[t]);
                 ok = CompileDll(compiler, srcPath, dllPath, logPath, TOOL_FLAGS[t]);
-            } else if (t == 3 && !clang.empty()) {
+            } else if ((t == 3 || t == 7) && !clang.empty()) {
                 SetStatus(std::string("КОМПИЛЯЦИЯ ") + TOOL_NAMES[t] + ": clang++ " + TOOL_FLAGS[t]);
                 ok = CompileDll(clang, srcPath, dllPath, logPath, TOOL_FLAGS[t]);
             } else if (t == 4 && !rustc.empty()) {
